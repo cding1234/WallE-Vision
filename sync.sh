@@ -20,4 +20,4 @@ if git diff --cached --quiet; then
 fi
 git commit -q -m "${1:-Update vision code}" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01SSrAbqJrNwMCTgyk4frzTR" && echo "Committed."
-git remote get-url origin >/dev/null 2>&1 && git push -q origin HEAD && echo "Pushed."
+if git remote get-url origin >/dev/null 2>&1; then git push -q origin HEAD && echo "Pushed."; else echo "No GitHub repository linked yet: not pushed."; fi
