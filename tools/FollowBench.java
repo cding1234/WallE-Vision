@@ -26,9 +26,12 @@ public class FollowBench {
     // ----- the camera, as PersonTracker behaves on recordings -----
     static double LOOK_S = 0.3;          // the Control Hub's detector: a look about every 0.3 s
     static double DIST_ERR = 0.05;       // distance error of one look (fraction)
-    static double MISS = 0.05;           // chance the detector misses them in a look
-    static final double FOV = Math.toRadians(70);
+    static double MISS = 0.05;
+    static final double CLOSE_DIST_ERR = 0.3; // (within 60 cm only their legs and middle are in view: the distance is a rough guess)           // chance the detector misses them in a look
+    static final double FOV = Math.toRadians(Double.parseDouble(System.getProperty("fov", "70"))); // (-Dfov=120: an ultrawide camera; give the tracker -Dwalle.fovDeg too)
     static final double FOCAL = 320 / Math.tan(FOV / 2);
+    /** Nearer than this only their hips and legs are in the picture (0.9 m at 70 degrees; a wider camera sees more of them: it scales with how high it sees). */
+    static final double LEGS_ONLY_M = 0.9 * Math.tan(Math.atan(Math.tan(Math.toRadians(35)) * 0.75)) / Math.tan(Math.atan(Math.tan(FOV / 2) * 0.75));
     static final double HOLD_S = 0.75;   // kept this long without a look finding them...
     static final double FLOW_HOLD_S = 5; // ...or this long while points on them are followed (in view)
     static final double HIDDEN_S = 3;    // held this long while someone's in front of them
@@ -74,6 +77,8 @@ public class FollowBench {
     double spinS;
     double fastestBack;        // fastest WallE backed away (m/s)
     int turnStarts;            // times WallE started turning while it could see them
+    int reversals;             // turned one way, then the other within a second: it overshot
+    double lastTurnAt = -9, lastTurnDir;
     boolean wasTurning;
     double passerEvery;
     final Random rnd;
@@ -112,8 +117,9 @@ public class FollowBench {
         if (walking && approach) {
             double dx = rx - px, dz = rz - pz, d = Math.hypot(dx, dz);
             double front = d - LENGTH / 2 - 0.12;
-            if (!reached && front > 0.8 && walked < 1.4) {
-                double step = Math.min(front - 0.8, 0.8 * dt);
+            double stopAt = pattern.equals("close40") ? 0.4 : 0.8;
+            if (!reached && front > stopAt && walked < 1.8) {
+                double step = Math.min(front - stopAt, 0.8 * dt);
                 px += dx / d * step;
                 pz += dz / d * step;
                 walked += step;
@@ -228,8 +234,8 @@ public class FollowBench {
         // The detector's looks: each sees the picture as it was when it started, and arrives LOOK_S later.
         if (time >= nextLook) {
             // (Closer than about 0.9 m only their hips and legs are in the picture, and the detector rarely finds them.)
-            boolean found = visible && !blocked && rnd.nextDouble() > (front < 0.9 ? 0.9 : MISS);
-            pending.add(new double[] {time + LOOK_S, found ? 1 : 0, front * (1 + DIST_ERR * rnd.nextGaussian()), front});
+            boolean found = visible && !blocked && rnd.nextDouble() > (front < LEGS_ONLY_M ? 0.9 : MISS);
+            pending.add(new double[] {time + LOOK_S, found ? 1 : 0, front * (1 + (front < 0.6 ? CLOSE_DIST_ERR : DIST_ERR) * rnd.nextGaussian()), front});
             // Up close, only part of them is in the picture (hips and hands), so where their box's middle is jumps about.
             centreNoise = (front < 1.0 ? 60 : front < 1.4 ? 25 : 5) * rnd.nextGaussian();
             nextLook = time + LOOK_S;
@@ -267,7 +273,10 @@ public class FollowBench {
         // Between looks, their points carry the distance along with how much bigger or smaller they get.
         double distCm = 100 * measuredDist * (visible && !blocked ? front / measuredAt : 1);
         double ahead = 320 + FOCAL * (CAM_LEFT * 100) / Math.max(distCm, 10);
-        return new PersonTracker.Target(seen, centerX, distCm, 640, ahead, true, 0.9, seen ? 0 : exitSide);
+        // Their box: about half a metre across (arms and all), cut off by the sides of the picture up close.
+        double half = FOCAL * 0.25 / Math.max(0.2, measuredDist * (visible && !blocked ? front / measuredAt : 1));
+        return new PersonTracker.Target(seen, centerX, distCm, 640, ahead, true, 0.9, seen ? 0 : exitSide,
+                Math.max(0, centerX - half), Math.min(640, centerX + half));
     }
 
     // ===================== WALLE'S PHYSICS (as the 3D simulator) =====================
@@ -421,6 +430,14 @@ public class FollowBench {
                 if (turning && !wasTurning && t.seen && time > 1) {
                     turnStarts++;
                 }
+                if (turning && t.seen && time > 1) {
+                    double dir = Math.signum(drive.left - drive.right);
+                    if (lastTurnDir != 0 && dir != lastTurnDir && time - lastTurnAt < 1) {
+                        reversals++;
+                    }
+                    lastTurnDir = dir;
+                    lastTurnAt = time;
+                }
                 wasTurning = turning;
                 if (-vF > fastestBack) {
                     fastestBack = -vF;
@@ -471,7 +488,7 @@ public class FollowBench {
             gapN = 1;
         }
         return new double[] {lostS, losses, bumps, Math.sqrt(gapSq / Math.max(1, gapN)), nearest * 100, farthest * 100, passerBumps,
-                backingS, turnWhileBacking / Math.max(0.01, backingS), swings, spinS, fastestBack, turnStarts};
+                backingS, turnWhileBacking / Math.max(0.01, backingS), swings, spinS, fastestBack, turnStarts, reversals};
     }
 
     private static sun.misc.Unsafe unsafe() {
@@ -503,6 +520,7 @@ public class FollowBench {
                 // name, walking speed (m/s), someone walks past every (s), detector misses, battery (V)
                 {"stands still (set from 2 m)", 0.0, 0.0, 0.05, 13.0},
                 {"walks up close (80 cm) and stands", -1.0, 0.0, 0.05, 13.0},
+                {"walks right up (40 cm) and stands, swaying", -1.0, 0.0, 0.05, 13.0, "close40"},
                 {"walks 0.8 m/s", 0.8, 0.0, 0.05, 13.0},
                 {"walks 1.2 m/s, people walk past", 1.2, 5.0, 0.05, 13.0},
                 {"walks 1.4 m/s, people walk past, dim (misses 30%)", 1.4, 4.0, 0.30, 13.0},
@@ -514,11 +532,11 @@ public class FollowBench {
                 {"steps quickly to the side (3 m at 1.4 m/s), close", 1.4, 0.0, 0.05, 13.0, "sidestep"},
         };
         long start = System.nanoTime();
-        System.out.printf(Locale.US, "%-52s %8s %7s %6s %9s %9s %9s %6s%n", "scenario (" + seeds + " runs of " + (int) seconds + " s)",
-                "lost s", "losses", "bumps", "gap rms", "nearest", "farthest", "turns");
-        System.out.println("  (bumps: WallE ran into them; someone walking past walking into WallE isn't counted. turns: times it started turning while it could see them)");
+        System.out.printf(Locale.US, "%-52s %8s %7s %6s %9s %9s %9s %6s %9s%n", "scenario (" + seeds + " runs of " + (int) seconds + " s)",
+                "lost s", "losses", "bumps", "gap rms", "nearest", "farthest", "turns", "overshot");
+        System.out.println("  (bumps: WallE ran into them; someone walking past walking into WallE isn't counted. turns: times it started turning while it could see them; overshot: turned back the other way within a second)");
         for (Object[] sc : scenarios) {
-            double[] sum = new double[13];
+            double[] sum = new double[14];
             double nearest = 999, farthest = 0;
             for (int s = 0; s < seeds; s++) {
                 MISS = (double) sc[3];
@@ -537,11 +555,12 @@ public class FollowBench {
                 sum[10] += r[10];
                 sum[11] = Math.max(sum[11], r[11]);
                 sum[12] += r[12];
+                sum[13] += r[13];
                 nearest = Math.min(nearest, r[4]);
                 farthest = Math.max(farthest, r[5]);
             }
-            System.out.printf(Locale.US, "%-52s %8.1f %7.1f %6.1f %7.0fcm %7.0fcm %7.0fcm %6.1f%n", sc[0], sum[0] / seeds, sum[1] / seeds,
-                    sum[2] / seeds, sum[3] / seeds, nearest, farthest, sum[12] / seeds);
+            System.out.printf(Locale.US, "%-52s %8.1f %7.1f %6.1f %7.0fcm %7.0fcm %7.0fcm %6.1f %9.1f%n", sc[0], sum[0] / seeds, sum[1] / seeds,
+                    sum[2] / seeds, sum[3] / seeds, nearest, farthest, sum[12] / seeds, sum[13] / seeds);
             if (sum[7] > 0) System.out.printf(Locale.US, "    (backing off %.1f s a run, at most %.2f m/s: turning %.0f deg/s on average, swinging left-right %.1f times; spinning to look for them %.1f s)%n", sum[7] / seeds, sum[11], sum[8] / seeds, sum[9] / seeds, sum[10] / seeds);
             if (sum[6] > 0) System.out.printf(Locale.US, "    (passers-by walked into WallE %.1f times a run)%n", sum[6] / seeds);
         }

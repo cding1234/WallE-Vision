@@ -69,8 +69,24 @@ public class PersonTracker implements VisionProcessor {
     /** The webcam is in WallE's left eye, this many cm left of the robot's centre line. */
     public static final double CAMERA_LEFT_OF_CENTER_CM = 10;
 
+    /**
+     * ZOOMED-IN LOOKS. The detector looks at a 416 x 416 picture, so the whole camera picture gets shrunk to fit (640 x
+     * 480 to 416 x 312), and someone far away, or anyone with a wide-angle camera, ends up small. So every other look,
+     * once someone's picked, it looks only at a square around them (ZOOM_BELOW: while they're less than this much of the
+     * picture's height), where they're up to twice as big to the detector. Same work per look.
+     */
+    /**
+     * A fisheye lens (many ultrawide webcams: straight lines bend, more towards the edges)? Then CAMERA_FOV_DEG is how
+     * wide it sees, and points are straightened (straighten()) before any distance is worked out from them. On footage
+     * from a 120-degree fisheye, without this distances were 35 to 40% off.
+     */
+    public static final boolean CAMERA_FISHEYE = false || Boolean.getBoolean("walle.fisheye"); // (true for a fisheye lens; the property: for tests on the Mac)
+    public static final boolean ZOOM_LOOKS = !Boolean.getBoolean("walle.noZoom");
+    private static final double ZOOM_BELOW = 0.6;
+    private static final int MIN_ZOOM_PX = 208;
+
     /** How wide the webcam sees side to side, in degrees. A Logitech C270 is about 60, a C920 about 70. */
-    public static final double CAMERA_FOV_DEG = 70;
+    public static final double CAMERA_FOV_DEG = Double.parseDouble(System.getProperty("walle.fovDeg", "70")); // (the property: for tests on the Mac)
 
     /** How high the webcam lens (WallE's left eye) is off the floor, in cm. It has to point straight ahead. */
     public static final double CAMERA_HEIGHT_CM = 73;
@@ -103,7 +119,7 @@ public class PersonTracker implements VisionProcessor {
     private static final double SAME_LOOK = 0.55;
     private static final double SURE_LOOK = 0.68;
     private static final double FIND_AGAIN_LOOK = Double.parseDouble(System.getProperty("walle.findAgain", "0.65"));
-    private static final int RELOCK_LOOKS = Integer.parseInt(System.getProperty("walle.relockLooks", "2"));
+    private static final int RELOCK_LOOKS = Integer.parseInt(System.getProperty("walle.relockLooks", "3"));
     /**
      * Checking every other picture that nobody stepped in front of them: their clothes colours (PersonDetector.clothes),
      * kept up to date with the light. Below this, someone else is in their box.
@@ -183,9 +199,21 @@ public class PersonTracker implements VisionProcessor {
          * be in view (just hidden behind something or someone).
          */
         public final int exitSide;
+        /**
+         * The left and right of their box (camera pixels). Up close they fill most of the picture (WallE's eye is low and
+         * the webcam's view narrow), and then their box says more than their middle or their distance does.
+         */
+        public final double boxLeft, boxRight;
 
         Target(boolean seen, double centerX, double distanceCm, int frameWidth, double straightAheadX,
                boolean known, double match, int exitSide) {
+            this(seen, centerX, distanceCm, frameWidth, straightAheadX, known, match, exitSide, centerX, centerX);
+        }
+
+        public Target(boolean seen, double centerX, double distanceCm, int frameWidth, double straightAheadX,
+                      boolean known, double match, int exitSide, double boxLeft, double boxRight) {
+            this.boxLeft = boxLeft;
+            this.boxRight = boxRight;
             this.seen = seen;
             this.centerX = centerX;
             this.distanceCm = distanceCm;
@@ -242,9 +270,11 @@ public class PersonTracker implements VisionProcessor {
         final double movedX;       // how far they'd moved (from the points) when this picture was taken
         final double movedY;
         final double grown;
+        final Rect area;           // the part of the picture the detector looked at (null = all of it; see ZOOM_LOOKS)
 
         Look(List<Rect> people, List<float[]> looks, List<Double> scores, List<float[]> faces, int measured, double poseCm,
-             double feetRow, double movedX, double movedY, double grown) {
+             double feetRow, double movedX, double movedY, double grown, Rect area) {
+            this.area = area;
             this.people = people;
             this.looks = looks;
             this.scores = scores;
@@ -298,6 +328,7 @@ public class PersonTracker implements VisionProcessor {
 
     // The person we're following.
     private Track them;                      // their box (null = nobody picked, or we lost them)
+    private Rect zoomNear;                   // where to zoom in for the detector's next look (null = don't; see ZOOM_LOOKS)
     private boolean pickedByFace;            // findThem's last pick was by their face (not just their body)
     private int relockVotes;                 // looks in a row that found them by their body while they were lost
     private boolean chosen;                  // someone has been picked
@@ -509,6 +540,7 @@ public class PersonTracker implements VisionProcessor {
                     waiting = frame.clone();
                     wantedLook = theirLook == null ? null : theirLook.clone();
                     wantedNear = them != null ? them.rect() : lastBox;
+                    zoomNear = them != null ? them.rect() : null; // (lost: whole-picture looks, they could be anywhere)
                     lookMovedX = movedX;
                     lookMovedY = movedY;
                     lookGrown = grown;
@@ -687,7 +719,9 @@ public class PersonTracker implements VisionProcessor {
             }
         }
         // If something was found once and not seen again, drop it right away (same as the laptop).
-        tracks.removeIf(t -> !matched.contains(t) && t.hits < CONFIRM_HITS && t != them);
+        // (Only if the look could have seen it: a zoomed-in look only sees part of the picture.)
+        tracks.removeIf(t -> !matched.contains(t) && t.hits < CONFIRM_HITS && t != them
+                && (look.area == null || look.area.contains(new Point(t.x + t.width / 2, t.y + t.height / 2))));
         if (them != null && them == before && !matched.contains(them)) {
             // Didn't find them this look. If someone else is where they were, that person is in front of them, so hold on.
             for (Track t : tracks) {
@@ -1073,15 +1107,67 @@ public class PersonTracker implements VisionProcessor {
             }
             double most = 40 + 0.3 * lastDistanceCm; // (the gap between a person and WallE can only change so fast)
             cm = measuredYet ? Math.max(lastDistanceCm - most, Math.min(lastDistanceCm + most, cm)) : cm;
-            lastDistanceCm = Math.max(20, keep * lastDistanceCm + (1 - keep) * cm);
+            if (KALMAN) {
+                double sure = byFeet > 0 ? 0.04 : byPose > 0 ? (onlyMiddle ? 0.2 : 0.08) : 0.15; // (how far off it may be)
+                lastDistanceCm = Math.max(20, filterDistance(cm, sure * cm));
+            } else {
+                lastDistanceCm = Math.max(20, keep * lastDistanceCm + (1 - keep) * cm);
+            }
             measuredYet = true;
         }
-        double floorAtBottom = floorDistance(frameHeight);
+        double floorAtBottom = floorDistance(straighten(frameWidth / 2.0, frameHeight, frameWidth, frameHeight).y);
         if (now.y + now.height >= 0.98 * frameHeight && byFeet <= 0 && floorAtBottom > 0) {
             // (Feet are off the bottom of the picture, so they're closer than the floor there.)
             lastDistanceCm = Math.min(lastDistanceCm, floorAtBottom + TOES_AHEAD_CM - BODY_HALF_DEPTH_CM);
         }
     }
+
+    /**
+     * OpenCV's Kalman filter on their distance: it keeps how far they are and how fast that's changing, and weighs each
+     * new measurement by how much it can be trusted (feet: a few %, pose: more, only their middle in view: a lot).
+     */
+    private double filterDistance(double cm, double offBy) {
+        long now = System.nanoTime();
+        if (distanceFilter == null || !measuredYet) {
+            distanceFilter = new org.opencv.video.KalmanFilter(2, 1, 0, CvType.CV_64F);
+            Mat h = new Mat(1, 2, CvType.CV_64F);
+            h.put(0, 0, 1, 0);
+            distanceFilter.set_measurementMatrix(h);
+            Mat state = new Mat(2, 1, CvType.CV_64F);
+            state.put(0, 0, cm, 0);
+            distanceFilter.set_statePost(state);
+            Mat p = Mat.zeros(2, 2, CvType.CV_64F);
+            p.put(0, 0, offBy * offBy, 0, 0, 100 * 100);
+            distanceFilter.set_errorCovPost(p);
+            filterAt = now;
+            return cm;
+        }
+        double dt = Math.max(0.01, Math.min(1, (now - filterAt) / 1e9));
+        filterAt = now;
+        Mat a = new Mat(2, 2, CvType.CV_64F);
+        a.put(0, 0, 1, dt, 0, 1);
+        distanceFilter.set_transitionMatrix(a);
+        double q = KALMAN_ACCEL * KALMAN_ACCEL; // (how fast the gap's speed can change: people and WallE speed up and stop)
+        Mat qm = new Mat(2, 2, CvType.CV_64F);
+        qm.put(0, 0, q * dt * dt * dt * dt / 4, q * dt * dt * dt / 2, q * dt * dt * dt / 2, q * dt * dt);
+        distanceFilter.set_processNoiseCov(qm);
+        Mat state = distanceFilter.get_statePost();
+        state.put(0, 0, lastDistanceCm); // (the points may have moved it on since the last look)
+        distanceFilter.set_statePost(state);
+        distanceFilter.predict();
+        Mat r = new Mat(1, 1, CvType.CV_64F);
+        r.put(0, 0, offBy * offBy);
+        distanceFilter.set_measurementNoiseCov(r);
+        Mat z = new Mat(1, 1, CvType.CV_64F);
+        z.put(0, 0, cm);
+        return distanceFilter.correct(z).get(0, 0)[0];
+    }
+
+    private org.opencv.video.KalmanFilter distanceFilter;
+    private long filterAt;
+    /** Use OpenCV's Kalman filter for their distance (see filterDistance), and how fast the gap's speed can change (cm/s/s). */
+    static final boolean KALMAN = !"false".equals(System.getProperty("walle.kalman")); // (on recordings: distance 10.4% off before, 9.9% with it)
+    static final double KALMAN_ACCEL = Double.parseDouble(System.getProperty("walle.kalmanAccel", "150"));
 
     /** How far away the floor is (cm) at this row of the picture, since the camera looks straight ahead. -1 if we can't tell. */
     private double floorDistance(double row) {
@@ -1091,7 +1177,27 @@ public class PersonTracker implements VisionProcessor {
 
     /** The camera's focal length, in camera pixels. */
     private double focal() {
-        return (frameWidth / 2.0) / Math.tan(Math.toRadians(CAMERA_FOV_DEG) / 2);
+        return lensFocal(frameWidth);
+    }
+
+    /** The focal length (pixels) for a picture this wide: for a fisheye lens, of the straightened picture (straighten()). */
+    static double lensFocal(int width) {
+        return CAMERA_FISHEYE ? (width / 2.0) / (Math.toRadians(CAMERA_FOV_DEG) / 2)
+                : (width / 2.0) / Math.tan(Math.toRadians(CAMERA_FOV_DEG) / 2);
+    }
+
+    /**
+     * Where a point of the camera picture would be if the lens didn't bend straight lines (with a fisheye lens; any other,
+     * it's where it is). A fisheye lens puts a point at an angle t from straight ahead f * t from the middle, where a
+     * normal lens puts it f * tan(t): so the distance maths (where their feet are, their pose) needs it straightened.
+     */
+    static Point straighten(double x, double y, int width, int height) {
+        if (!CAMERA_FISHEYE) {
+            return new Point(x, y);
+        }
+        double f = lensFocal(width), dx = x - width / 2.0, dy = y - height / 2.0, r = Math.hypot(dx, dy);
+        double k = r < 1e-6 ? 1 : f * Math.tan(Math.min(1.4, r / f)) / r;
+        return new Point(width / 2.0 + dx * k, height / 2.0 + dy * k);
     }
 
     // ===================== THE RESULT =====================
@@ -1116,7 +1222,9 @@ public class PersonTracker implements VisionProcessor {
                 exit = wentTo;
             }
         }
-        return new Target(t != null, lastCenterX, lastDistanceCm, frameWidth, ahead, chosen, t != null ? alike : 0, exit);
+        Rect b = lastBox != null ? lastBox : new Rect((int) lastCenterX, 0, 0, 0);
+        return new Target(t != null, lastCenterX, lastDistanceCm, frameWidth, ahead, chosen, t != null ? alike : 0, exit,
+                Math.max(0, b.x), Math.min(frameWidth, b.x + b.width));
     }
 
     /**
@@ -1310,11 +1418,27 @@ public class PersonTracker implements VisionProcessor {
 
     // ===================== THE DETECTOR'S AND CHECKER'S THREADS =====================
 
+    /**
+     * The part of the picture a zoomed-in look looks at: a square around them (a bit bigger than them, at least
+     * MIN_ZOOM_PX across, so at most twice as big as the detector's own size), or null to look at all of it (nobody
+     * picked, or they're big enough already).
+     */
+    static Rect zoomArea(Rect near, int width, int height) {
+        if (near == null || near.height > ZOOM_BELOW * height) {
+            return null;
+        }
+        int side = (int) Math.min(Math.min(width, height), Math.max(MIN_ZOOM_PX, Math.max(1.4 * near.height, 3 * near.width)));
+        int x = Math.max(0, Math.min(width - side, near.x + near.width / 2 - side / 2));
+        int y = Math.max(0, Math.min(height - side, near.y + near.height / 2 - side / 2));
+        return new Rect(x, y, side, side);
+    }
+
     private void runDetector() {
         while (!closed) {
             Mat frame;
             float[] wanted;
             Rect near;
+            Rect zoomAt;
             double atX;
             double atY;
             double atGrown;
@@ -1332,6 +1456,7 @@ public class PersonTracker implements VisionProcessor {
                 frame = waiting;
                 wanted = wantedLook;
                 near = wantedNear;
+                zoomAt = zoomNear;
                 atX = lookMovedX;
                 atY = lookMovedY;
                 atGrown = lookGrown;
@@ -1339,7 +1464,33 @@ public class PersonTracker implements VisionProcessor {
                 busy = true;
             }
             try {
-                List<Rect> people = detector.find(frame, CAMERA_GIVES_RGB, MIN_SCORE);
+                // Every other look, zoomed in on where they are (see ZOOM_LOOKS); the rest, the whole picture.
+                Rect zoom = ZOOM_LOOKS && lookRound % 2 == 1 ? zoomArea(zoomAt, frame.cols(), frame.rows()) : null;
+                List<Rect> people;
+                List<Double> scores;
+                if (zoom != null) {
+                    Mat part = frame.submat(zoom);
+                    List<Rect> found = detector.find(part, CAMERA_GIVES_RGB, MIN_SCORE);
+                    List<Double> foundScores = detector.lastScores();
+                    part.release();
+                    people = new ArrayList<>();
+                    scores = new ArrayList<>();
+                    for (int i = 0; i < found.size(); i++) {
+                        Rect r = found.get(i);
+                        // (A box cut off by the edge of the zoomed-in part is only part of someone: the whole-picture
+                        // looks see all of them.)
+                        boolean cut = (r.x <= 2 && zoom.x > 0) || (r.y <= 2 && zoom.y > 0)
+                                || (r.x + r.width >= zoom.width - 2 && zoom.x + zoom.width < frame.cols())
+                                || (r.y + r.height >= zoom.height - 2 && zoom.y + zoom.height < frame.rows());
+                        if (!cut) {
+                            people.add(new Rect(r.x + zoom.x, r.y + zoom.y, r.width, r.height));
+                            scores.add(i < foundScores.size() ? foundScores.get(i) : 1.0);
+                        }
+                    }
+                } else {
+                    people = detector.find(frame, CAMERA_GIVES_RGB, MIN_SCORE);
+                    scores = detector.lastScores();
+                }
                 List<float[]> looks = new ArrayList<>();
                 for (Rect p : people) {
                     looks.add(detector.describe(frame, CAMERA_GIVES_RGB, p));
@@ -1379,7 +1530,7 @@ public class PersonTracker implements VisionProcessor {
                     }
                     faces.add(skip ? null : detector.face(frame, CAMERA_GIVES_RGB, p));
                 }
-                latestLook = new Look(people, looks, detector.lastScores(), faces, measured, poseCm, feetRow, atX, atY, atGrown);
+                latestLook = new Look(people, looks, scores, faces, measured, poseCm, feetRow, atX, atY, atGrown, zoom);
                 lookRound++;
             } catch (RuntimeException e) {
                 lastError = "Person detector: " + e.getMessage();
@@ -2075,9 +2226,10 @@ public class PersonTracker implements VisionProcessor {
                     double y = at[j * 5 + 1] / k + y0;
                     if (visible >= 0.5 && x >= 0 && y >= 0 && x < w && y < h) {
                         body.add(new Point3(real[j * 3], real[j * 3 + 1], real[j * 3 + 2]));
-                        seen.add(new Point(x, y));
+                        Point straight = straighten(x, y, w, h); // (as if the lens didn't bend straight lines)
+                        seen.add(straight);
                         if (feetRow != null && j >= FIRST_FOOT_POINT && y < FEET_EDGE * h && box.y + box.height < FEET_EDGE * h) {
-                            feetRow[0] = Math.max(feetRow[0], y); // (heels and toes are points 29 to 32)
+                            feetRow[0] = Math.max(feetRow[0], straight.y); // (heels and toes are points 29 to 32)
                         }
                     }
                 }
@@ -2088,8 +2240,33 @@ public class PersonTracker implements VisionProcessor {
                 camera.put(0, 0, focal, 0, w / 2.0, 0, focal, h / 2.0, 0, 0, 1);
                 Mat turn = new Mat();
                 Mat at3d = new Mat();
-                boolean solved = Calib3d.solvePnP(new MatOfPoint3f(body.toArray(new Point3[0])), new MatOfPoint2f(seen.toArray(new Point[0])),
-                        camera, new MatOfDouble(), turn, at3d, false, Calib3d.SOLVEPNP_SQPNP);
+                MatOfPoint3f bodyPoints = new MatOfPoint3f(body.toArray(new Point3[0]));
+                MatOfPoint2f seenPoints = new MatOfPoint2f(seen.toArray(new Point[0]));
+                boolean solved;
+                if (PNP.equals("ransac")) {
+                    // (RANSAC: tries small sets of points and keeps the answer most points agree with, so a few points the
+                    // pose model got wrong don't pull it off; then refines it on those points.)
+                    Mat inliers = new Mat();
+                    solved = Calib3d.solvePnPRansac(bodyPoints, seenPoints, camera, new MatOfDouble(), turn, at3d, false,
+                            100, 8.0f, 0.99, inliers, Calib3d.SOLVEPNP_SQPNP);
+                    if (solved && inliers.rows() >= 6) {
+                        List<Point3> goodBody = new ArrayList<>();
+                        List<Point> goodSeen = new ArrayList<>();
+                        for (int r = 0; r < inliers.rows(); r++) {
+                            int i = (int) inliers.get(r, 0)[0];
+                            goodBody.add(body.get(i));
+                            goodSeen.add(seen.get(i));
+                        }
+                        Calib3d.solvePnPRefineLM(new MatOfPoint3f(goodBody.toArray(new Point3[0])),
+                                new MatOfPoint2f(goodSeen.toArray(new Point[0])), camera, new MatOfDouble(), turn, at3d);
+                    }
+                    inliers.release();
+                } else {
+                    solved = Calib3d.solvePnP(bodyPoints, seenPoints, camera, new MatOfDouble(), turn, at3d, false, Calib3d.SOLVEPNP_SQPNP);
+                    if (solved && PNP.equals("lm")) {
+                        Calib3d.solvePnPRefineLM(bodyPoints, seenPoints, camera, new MatOfDouble(), turn, at3d);
+                    }
+                }
                 // How far their hips are, ahead plus to the side (the camera looks level, so height doesn't matter). When they're
                 // cut off by the picture it reads a bit close, so we fix it with CUT_OFF_POSE_READS, which we learnt from recordings.
                 double cm = 100 * Math.hypot(at3d.get(0, 0)[0], at3d.get(2, 0)[0]);
@@ -2106,6 +2283,14 @@ public class PersonTracker implements VisionProcessor {
         }
 
         private static final int POSE_INPUT = 256;
+        /**
+         * How their pose becomes a distance (OpenCV): "lm" = solvePnP (SQPnP), then refined with solvePnPRefineLM (a little
+         * more accurate on recordings); "sqpnp" = without refining; "ransac" = solvePnPRansac, which was less accurate.
+         */
+        static final String PNP = System.getProperty("walle.pnp", "lm");
+        /** Even out the light (OpenCV's CLAHE) before the detector looks: for dim or uneven light. */
+        static final boolean CLAHE_LOOKS = Boolean.getBoolean("walle.clahe");
+        private final org.opencv.imgproc.CLAHE clahe = Imgproc.createCLAHE(2.0, new Size(8, 8));
         private static final int FIRST_FOOT_POINT = 29;
         /** Their heels and toes, and the detector's box, have to end above this fraction of the picture height to count. */
         private static final double FEET_EDGE = 0.985;
@@ -2151,6 +2336,19 @@ public class PersonTracker implements VisionProcessor {
                     Imgproc.cvtColor(square, rgbPicture, Imgproc.COLOR_RGBA2RGB);
                 } else {
                     square.copyTo(rgbPicture);
+                }
+                if (CLAHE_LOOKS) { // (on the lightness only, so colours stay as they are)
+                    Mat lab = new Mat();
+                    List<Mat> parts = new ArrayList<>();
+                    Imgproc.cvtColor(rgbPicture, lab, Imgproc.COLOR_RGB2Lab);
+                    Core.split(lab, parts);
+                    clahe.apply(parts.get(0), parts.get(0));
+                    Core.merge(parts, lab);
+                    Imgproc.cvtColor(lab, rgbPicture, Imgproc.COLOR_Lab2RGB);
+                    lab.release();
+                    for (Mat m : parts) {
+                        m.release();
+                    }
                 }
                 Core.copyMakeBorder(rgbPicture, square, top, INPUT - newHeight - top, left, INPUT - newWidth - left,
                         Core.BORDER_CONSTANT, new Scalar(0, 0, 0));

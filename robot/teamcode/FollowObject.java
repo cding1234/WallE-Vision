@@ -88,9 +88,27 @@ public class FollowObject extends LinearOpMode {
     public static final double GENTLE_BACK_CM = 35;
     public static final double PERSON_BACK_UP_POWER = 0.3;
     /**
-     * Backing away: only steer if they're this far off to one side (-1..1 across the picture, smoothed), and then more
-     * the farther off they are (BACKING_TURN_GAIN), up to BACKING_MAX_TURN: enough to keep them in the picture, without
-     * swinging round after every jump of their box.
+     * UP CLOSE. WallE's eye is low and the webcam's view narrow, so up close a person fills most of the picture: their
+     * box's middle jumps about, and their distance is only a rough guess (only their legs and middle are in view). So:
+     * - When their box is wider than FILLS_VIEW of the picture (smoothed), WallE never drives towards them, and backs
+     *   away gently until they no longer fill the view, whatever the distance says.
+     * - Steering while close (filling the view, or backing away): as long as the point straight ahead of WallE is inside
+     *   the middle of their box (more than CLOSE_STEER_FROM of its width in from either side), they're in front of it,
+     *   and it doesn't turn at all. Past that, a gentle turn (at most CLOSE_MAX_TURN), till straight ahead is
+     *   CLOSE_STEER_UNTIL in from their side again. Standing still the treads would lurch round (TURN_START_POWER), so
+     *   it eases back a little while it turns: moving treads turn gently.
+     */
+    public static final double FILLS_VIEW = 0.5;
+    public static final double CLOSE_STEER_FROM = 0.15;
+    public static final double CLOSE_STEER_UNTIL = 0.3;
+    public static final double CLOSE_MAX_TURN = 0.3;
+    /** Near them and standing still, turn while creeping at this power (see the steering in Controller). */
+    public static final double CREEP_POWER = 0.14;
+    public static final boolean CREEP_TO_TURN = !Boolean.getBoolean("t.noCreep");
+    /**
+     * Backing away from someone who doesn't fill the view: only steer if they're this far off to one side (-1..1 across
+     * the picture, smoothed), and then more the farther off they are (BACKING_TURN_GAIN), up to BACKING_MAX_TURN: enough
+     * to keep them in the picture, without swinging round after every jump of their box...
      */
     public static final double BACKING_TURN_OFFSET = 0.15;
     public static final double BACKING_TURN_GAIN = 0.6;
@@ -98,7 +116,7 @@ public class FollowObject extends LinearOpMode {
     /**
      * ...but if they're heading out of the picture (smoothed, farther off than BACKING_STEADY_WITHIN; or right now,
      * farther off than BACKING_STEADY_NOW: someone stepping quickly to the side), it turns normally to keep them in
-     * view. (Judged only by the smoothed place, a quick sidestep was out of the picture before WallE turned at all.)
+     * view, though never harder than MAX_TURN_POWER while backing.
      */
     public static final double BACKING_STEADY_WITHIN = 0.35;
     public static final double BACKING_STEADY_NOW = 0.4;
@@ -163,6 +181,11 @@ public class FollowObject extends LinearOpMode {
      */
     public static final int CENTER_TOLERANCE_PIXELS = 60;
     public static final double STEER_UNTIL = 0.5;
+    /**
+     * The steering was tuned with a 70-degree webcam. A wider one (PersonTracker.CAMERA_FOV_DEG) shows the same angle
+     * fewer pixels off the middle, so offsets are scaled by this to steer the same.
+     */
+    public static final double FOV_SCALE = Math.tan(Math.toRadians(PersonTracker.CAMERA_FOV_DEG / 2)) / Math.tan(Math.toRadians(35));
     /** Lost them close up, well off to one side (more than this, -1..1): they went that way (they leave the picture before reaching its edge). */
     public static final double LOST_TO_SIDE = 0.4;
 
@@ -264,7 +287,9 @@ public class FollowObject extends LinearOpMode {
         private long backSinceNanos;               // when BACK was pressed (0 = it isn't)
         private boolean steering;                  // turning toward them last loop (keeps turning till they're nearer the middle)
         private boolean backingUp;                 // backing away from someone too close (till properly back)
+        private double fill;                       // how much of the picture's width their box fills, smoothed
         private double smoothOffset;               // where they are across the picture, smoothed
+        private double lastAcross;                 // where they were across the picture (-1..1, not scaled like lastOffset)
         private double lastForward;                // last loop's forward power
         private double ownSpeedCmS;                // how fast WallE is going (from its power), smoothed like gapRateCmS
         private double theirSpeedCmS;              // how fast they're walking (WallE's speed + how fast the gap opens)
@@ -402,7 +427,11 @@ public class FollowObject extends LinearOpMode {
                 return lookForThem(target);
             }
             // Where they are: -1 = left edge of the picture, 1 = right edge (0 = straight ahead of WallE).
-            double offset = (target.centerX - target.straightAheadX) / (target.frameWidth / 2.0);
+            // (across: how far across the picture, for whether they're near its edge. offset: the same as an angle, as it
+            // would be on the 70-degree webcam all the steering was tuned with, so a wider camera steers the same.)
+            double across = (target.centerX - target.straightAheadX) / (target.frameWidth / 2.0);
+            double offset = across * FOV_SCALE;
+            lastAcross = across;
             lostSinceNanos = 0;
 
             // Speed: adaptive (see KEEP_UP and BRAKE). How fast is the gap changing? (Smoothed over about
@@ -410,6 +439,10 @@ public class FollowObject extends LinearOpMode {
             double gap = target.distanceCm - stopDistanceCm;
             long now = clock.getAsLong();
             double dt = lastSeenNanos == 0 ? 0 : Math.min(0.2, (now - lastSeenNanos) / 1e9);
+            // How much of the picture they fill (smoothed: up close their box jumps about).
+            double boxWidth = Math.max(0, target.boxRight - target.boxLeft);
+            fill = dt == 0 ? boxWidth / target.frameWidth : fill + (boxWidth / target.frameWidth - fill) * Math.min(1, dt / 0.3);
+            boolean fills = fill > FILLS_VIEW;
             if (dt > 0) {
                 double rate = (target.distanceCm - lastDistanceCm) / dt;
                 gapRateCmS += (rate - gapRateCmS) * dt / (0.5 + dt);
@@ -450,19 +483,26 @@ public class FollowObject extends LinearOpMode {
                         ? MIN_MOVE_POWER + (GENTLE_BACK_POWER - MIN_MOVE_POWER) * Math.max(0, tooClose) / GENTLE_BACK_CM
                         : GENTLE_BACK_POWER + (PERSON_BACK_UP_POWER - GENTLE_BACK_POWER) * Math.min(1, (tooClose - GENTLE_BACK_CM) / 30));
                 action = "Too close - backing up";
-            } else if (theirPace > 0) {
+            } else if (theirPace > 0 && !fills) {
                 // About right, and they're walking: keep pace. (Less and less once WallE is nearer than the stop distance:
                 // they may be stopping, and the camera only shows it a moment later.)
                 forward = Range.clip((theirPace + keepUpPower) * Range.clip(1 + gap / PERSON_TOO_CLOSE_CM, 0, 1)
                         + BRAKE_CLOSING * Math.min(0, gapRateCmS), 0, fastest);
             }
-            if (gap > -PERSON_CLOSE_ENOUGH_CM / 2) {
+            if (fills) {
+                // So close they fill the view: the distance can't be trusted. Never towards them; gently away.
+                keepUpPower = 0;
+                backingUp = true;
+                forward = Math.min(forward, -GENTLE_BACK_POWER);
+                action = "Very close - backing up gently";
+            }
+            if (gap > -PERSON_CLOSE_ENOUGH_CM / 2 && !fills) {
                 backingUp = false;
             }
             // Steering: turn toward them, unless they're nearly straight ahead. Treads need a firm push to turn (see
             // TURN_START_POWER): start from the least power that turns WallE, plus more the farther off they are.
             // Standing still, that turn is a lurch, so only for more than a small miss.
-            double offCentre = Math.abs(target.centerX - target.straightAheadX);
+            double offCentre = Math.abs(offset) * 320; // (pixels on the 640-wide, 70-degree webcam CENTER_TOLERANCE_PIXELS is for)
             boolean standing = Math.abs(forward) < 0.1;
             // Once the treads break loose WallE swings round fast, and the camera's pictures are a moment old:
             // steering until they're in the middle would swing past them. So steer by where they're heading
@@ -474,10 +514,19 @@ public class FollowObject extends LinearOpMode {
             double heading = offset + offsetRate * TURN_LEAD_S;
             boolean comingToMiddle = Math.signum(heading) != Math.signum(offset) || Math.abs(heading) < 0.3 * Math.abs(offset);
             double turn = 0;
-            // (Where they are, smoothed over about half a second: up close only part of them is in view, and their box
-            // jumps about.)
             smoothOffset += (offset - smoothOffset) * Math.min(1, dt / 0.5);
-            if (backingUp && Math.abs(smoothOffset) < BACKING_STEADY_WITHIN && Math.abs(offset) < BACKING_STEADY_NOW) {
+            if (fills && boxWidth > 1) {
+                // Close (see FILLS_VIEW): in front of WallE as long as straight ahead is inside the middle of their box.
+                double inside = (target.straightAheadX - target.boxLeft) / boxWidth; // (0 = their left side, 1 = right)
+                double edge = steering ? CLOSE_STEER_UNTIL : CLOSE_STEER_FROM;
+                if (inside < edge || inside > 1 - edge) {
+                    double how = Range.clip((inside < 0.5 ? edge - inside : inside - (1 - edge)) / 0.5, 0, 1);
+                    turn = (inside < 0.5 ? 1 : -1) * (TURN_START_POWER_MOVING + (CLOSE_MAX_TURN - TURN_START_POWER_MOVING) * how);
+                    if (forward > -MIN_MOVE_POWER) {
+                        forward = -1.5 * MIN_MOVE_POWER; // (ease back while turning: moving treads turn gently, standing ones lurch)
+                    }
+                }
+            } else if (backingUp && Math.abs(smoothOffset) < BACKING_STEADY_WITHIN && Math.abs(across) < BACKING_STEADY_NOW) {
                 // Backing away from someone near the middle of the picture: steady, no swinging round after every jump of
                 // their box. Only a gentle nudge if they're clearly off to one side.
                 if (Math.abs(smoothOffset) > BACKING_TURN_OFFSET) {
@@ -486,7 +535,18 @@ public class FollowObject extends LinearOpMode {
                 }
             } else if (offCentre > CENTER_TOLERANCE_PIXELS * (standing ? 2 : 1) * (steering ? STEER_UNTIL : 1) && !comingToMiddle) {
                 double least = standing ? TURN_START_POWER : TURN_START_POWER_MOVING;
-                double most = MAX_TURN_POWER + (EDGE_TURN_POWER - MAX_TURN_POWER) * Range.clip((Math.abs(offset) - 0.6) / 0.3, 0, 1);
+                // (The hard edge turn only when they're well away: up close a small step to the side puts them far
+                // off-centre, and a hard turn swings right past them.)
+                double most = backingUp || gap < PERSON_SLOW_DOWN_CM / 2 ? MAX_TURN_POWER
+                        : MAX_TURN_POWER + (EDGE_TURN_POWER - MAX_TURN_POWER) * Range.clip((Math.abs(across) - 0.6) / 0.3, 0, 1);
+                if (standing && CREEP_TO_TURN && gap <= PERSON_CLOSE_ENOUGH_CM && gap > -PERSON_SLOW_DOWN_CM / 2) {
+                    // At (or a little inside) the stop distance and standing still: standing treads only turn at
+                    // TURN_START_POWER, and then lurch round past them. So creep back a little and turn with moving
+                    // treads: gently. (Only ever back: someone stepping aside seems farther, and creeping towards them
+                    // brought WallE within half a metre on the bench.)
+                    forward = -CREEP_POWER;
+                    least = TURN_START_POWER_MOVING;
+                }
                 turn = Math.signum(offset) * (least + (most - least) * Math.min(1, Math.abs(heading)));
             }
             steering = turn != 0;
@@ -539,7 +599,7 @@ public class FollowObject extends LinearOpMode {
             if (scanDirection == 0 && direction != 0) {
                 scanDirection = direction; // (the side they went: scan that way, even once the guess says they're back in the middle)
             }
-            if (direction == 0 && Math.abs(lastOffset) > LOST_TO_SIDE) {
+            if (direction == 0 && Math.abs(lastAcross) > LOST_TO_SIDE) {
                 direction = lastOffset < 0 ? -1 : 1; // (close up they leave the picture before reaching its edge: well off to one side = that way)
                 if (scanDirection == 0) scanDirection = direction;
             }

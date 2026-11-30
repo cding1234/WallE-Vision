@@ -5,6 +5,40 @@ import java.nio.file.*; import java.util.*;
 /** The person tracker on a recording: choose the person (yellow box on them, A), then how well they're kept. */
 public class PersonEval {
     static final double ROUGH = Double.parseDouble(System.getProperty("rough", "0"));
+    // -Dwide=120: as a 120-degree camera would see it (the footage was filmed at 70 degrees): shrunk by
+    // tan(35)/tan(60) in the middle of the picture, with plain background colour around it (what's out there wasn't filmed).
+    // -Dfisheye=true: and with a fisheye lens's bending (equidistant), as many ultrawide webcams have.
+    static final double WIDE = Double.parseDouble(System.getProperty("wide", "0"));
+    static final boolean FISHEYE = Boolean.getBoolean("fisheye");
+    static final double SHRINK = WIDE > 0 ? Math.tan(Math.toRadians(35)) / Math.tan(Math.toRadians(WIDE / 2)) : 1;
+    static Mat fishX, fishY;
+    /** Where a point of the filmed picture ends up in the wide one. */
+    static double[] toWide(double x, double y) {
+        double u = 320 + (x - 320) * SHRINK, v = 240 + (y - 240) * SHRINK;
+        if (FISHEYE) { // rectilinear radius r = f tan(t)  ->  fisheye radius f' t
+            double fr = 320 / Math.tan(Math.toRadians(WIDE / 2)), ff = 320 / Math.toRadians(WIDE / 2);
+            double dx = u - 320, dy = v - 240, r = Math.hypot(dx, dy);
+            if (r > 0) { double k = ff * Math.atan(r / fr) / r; u = 320 + dx * k; v = 240 + dy * k; }
+        }
+        return new double[] {u, v};
+    }
+    static Mat widen(Mat src) {
+        Mat canvas = new Mat(480, 640, src.type(), Core.mean(src)); // (plain: what's out there wasn't filmed)
+        Mat small = new Mat(); Imgproc.resize(src, small, new Size(Math.round(640 * SHRINK), Math.round(480 * SHRINK)), 0, 0, Imgproc.INTER_AREA);
+        int x0 = (640 - small.cols()) / 2, y0 = (480 - small.rows()) / 2;
+        small.copyTo(canvas.submat(new org.opencv.core.Rect(x0, y0, small.cols(), small.rows())));
+        if (!FISHEYE) return canvas;
+        if (fishX == null) { // for each pixel of the fisheye picture, where it comes from in the rectilinear one
+            fishX = new Mat(480, 640, CvType.CV_32F); fishY = new Mat(480, 640, CvType.CV_32F);
+            double fr = 320 / Math.tan(Math.toRadians(WIDE / 2)), ff = 320 / Math.toRadians(WIDE / 2);
+            for (int v = 0; v < 480; v++) for (int u = 0; u < 640; u++) {
+                double dx = u - 320, dy = v - 240, r = Math.hypot(dx, dy), k = r == 0 ? 1 : fr * Math.tan(Math.min(1.5, r / ff)) / r;
+                fishX.put(v, u, 320 + dx * k); fishY.put(v, u, 240 + dy * k);
+            }
+        }
+        Mat out = new Mat(); Imgproc.remap(canvas, out, fishX, fishY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE, new Scalar(0));
+        return out;
+    }
     static final Random rnd = new Random(3);
     /** As a real webcam in a real room might see it: brighter or darker, more or less contrast, a colour cast, noise. */
     static Mat rough(Mat in, Random r) {
@@ -47,6 +81,11 @@ public class PersonEval {
             if (ROUGH > 0) bgr = rough(bgr, rnd);
             String[] tb = rows.get(i)[3].split(" ");
             double bx = Double.parseDouble(tb[0]), by = Double.parseDouble(tb[1]), bw = Double.parseDouble(tb[2]), bh = Double.parseDouble(tb[3]);
+            if (WIDE > 0) { // (as a wider camera would see it: everything smaller, the footage in the middle; see widen())
+                bgr = widen(bgr);
+                double[] w0 = toWide(bx, by), w1 = toWide(bx + bw, by + bh);
+                bx = w0[0]; by = w0[1]; bw = w1[0] - w0[0]; bh = w1[1] - w0[1];
+            }
             boolean hideNow = false;
             for (int[] h : hides) hideNow |= i >= h[0] && i <= h[1];
             if (hideNow) { // (a grey patch a little bigger than them: nothing for the detector to find)
@@ -54,6 +93,7 @@ public class PersonEval {
                 int x0 = Math.max(0, r.x), y0 = Math.max(0, r.y), x1 = Math.min(640, r.x + r.width), y1 = Math.min(480, r.y + r.height);
                 if (x1 > x0 && y1 > y0) Imgproc.rectangle(bgr, new org.opencv.core.Point(x0, y0), new org.opencv.core.Point(x1, y1), Core.mean(bgr), -1);
             }
+            if (System.getProperty("save") != null && i % 150 == 0) Imgcodecs.imwrite(System.getProperty("save") + String.format("/%05d.jpg", i), bgr);
             Mat rgb = new Mat(); Imgproc.cvtColor(bgr, rgb, Imgproc.COLOR_BGR2RGB);
             if (chosenAt >= 0 && !t.getTarget().known && i <= chosenAt + 3) {
                 if (Boolean.getBoolean("trace")) System.out.println("  couldn't choose them at pic " + chosenAt + ": " + t.getMessage());

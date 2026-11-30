@@ -36,6 +36,14 @@ On the Driver Station, Configure Robot:
 - the four motors named `fl`, `bl`, `fr`, `br`
 - the USB webcam named `Webcam 1` (it's in WallE's left eye)
 
+**A different webcam.** In `PersonTracker`, set `CAMERA_FOV_DEG` to how wide it sees (side to side),
+and `CAMERA_FISHEYE` to `true` if it's a fisheye lens (straight lines bend, more towards the edges:
+many ultrawide webcams). The steering scales itself to the angle. Tested on recordings made to look
+like a 120-degree camera: people are only 40% as big in the picture, but zoomed-in looks (below)
+kept the right person 95% of the time (88% without them), and a fisheye's distances, 40% off without
+`CAMERA_FISHEYE`, were 7% off with it. Faces need their eyes 10 pixels apart, so with a 120-degree
+camera at 640 x 480 they're only recognised within about 1.2 m (2.9 m with a 70-degree one).
+
 ### Using Follow Person
 
 It works like the laptop app: everyone in view gets a box, and you pick one. No calibration:
@@ -61,6 +69,10 @@ doesn't flicker. Each new box is checked once by the pose model (MediaPipe Pose)
 thread (on the laptop, YOLOX does this): only boxes with a body in them count, so a wall or a
 coat isn't taken for a person: a new box needs the detector to be fairly sure (40%), and the
 pose model has to find a body in it twice, in two different looks. As WallE turns, every box moves with the picture.
+The detector looks at a 416 x 416 picture, so the camera picture is shrunk to fit. Every other look,
+once someone's picked and in view, it looks only at a square around them instead (`ZOOM_LOOKS`),
+where they're up to twice as big: someone far away, or anyone with a wide-angle camera, is found
+more often.
 
 **Keeping the right person.** Between the detector's looks, points on them are followed from
 picture to picture (Lucas-Kanade optical flow, OpenCV's), so their box keeps up when they walk
@@ -109,10 +121,17 @@ hips; ANSUR II, the US Army's survey of 6,068 adults). From:
   the floor gives their distance from the camera's height alone (`CAMERA_HEIGHT_CM`, 73). The
   most exact, so it counts for most (80%).
 - **their pose**: 33 points on their body in 3D, and OpenCV's solvePnP works out how far a body
-  like that must be. It works with their feet or head out of view. A body bigger or smaller
+  like that must be (SQPnP, then refined with OpenCV's `solvePnPRefineLM`). It works with their
+  feet or head out of view. A body bigger or smaller
   than average reads a little near or far, so while their feet are in view WallE learns how
   much, and corrects their pose by it when their feet aren't.
 - very close up with neither, how much wider they've got since it was last sure.
+
+Each new distance goes through OpenCV's Kalman filter, which keeps how far they are and how fast
+that's changing, and trusts each measurement as much as it deserves (feet most, only their middle in
+view least). On recordings, refining and the filter took the distance from 9.1% off on average to
+8.5% (and from 10.8% to 8.6% when they're near). Also tried and left out: `solvePnPRansac` (less
+accurate) and evening out the light with CLAHE before the detector looks (it found people less often).
 
 **Driving.** WallE matches their speed. How fast they're walking = how fast WallE is going (from
 its power, `WALLE_TOP_SPEED_CM_S` at full power: measure it on WallE, driving straight at full
@@ -140,15 +159,22 @@ it turns harder (`EDGE_TURN_POWER`), so they stay in view.
 
 **Too close.** If someone comes nearer than the stop distance, WallE backs away slowly
 (`GENTLE_BACK_POWER` while only a little too close, up to `PERSON_BACK_UP_POWER` when they're
-under about a metre away, where the camera only sees their legs) until it's properly back at the
-stop distance: at most about 0.45 m/s on the bench, from 0.64 before. While they're near the middle
-of the picture it steers by where they are smoothed over half a second, and only nudges gently (up
-close only part of them is in view and their box jumps about); if they're heading out of the
-picture, judged by where they are right now too, it turns normally to keep them in view: keeping
-them in view comes before the distance. (On the bench, someone stepping quickly to the side close up
-was lost for 2.1 s a run before, 0.3 s now; on a tight square with sharp turns, 5.7 s before, none
-now.) If it loses them while they're too close, it turns towards the side they were on if they
-were well off to one side, or else backs straight up slowly, for up to a second, then scans.
+under about a metre away) until it's properly back at the stop distance. While they're near the
+middle of the picture it steers by where they are smoothed over half a second, and only nudges
+gently; if they're heading out of the picture it turns to keep them in view, but never with the hard
+edge turn (that's only for people well away: up close a small step to the side puts them far
+off-centre, and a hard turn swings right past them). At the stop distance, standing still, it turns
+while creeping back a little (`CREEP_POWER`): standing treads only turn at `TURN_START_POWER` and
+lurch round past them, moving treads turn gently (on the bench WallE overshot, turning back the
+other way within a second, about a third less often).
+
+**Up close.** WallE's eye is low and the webcam's view narrow, so within about a metre a person fills
+most of the picture: their box's middle jumps about, and their distance is a rough guess (within
+50 cm only their legs and middle are in view). So once their box is wider than half the picture
+(`FILLS_VIEW`), WallE never drives towards them and backs away gently till they no longer fill the
+view, whatever the distance says. And it only turns if the point straight ahead of it is no longer
+in the middle of their box (`CLOSE_STEER_FROM`): while it is, they're in front of WallE, wherever
+their box's middle is. Then it turns gently (`CLOSE_MAX_TURN`), easing back as it turns.
 
 **When it loses them.** For the first second WallE carries on as they left: if they went out of
 the left of the picture it turns left after them (right, right); if they were too close to see, it
@@ -157,7 +183,7 @@ backs up; if they vanished in the middle (someone in front?), it waits. Still lo
 round towards the side they went, or, if it doesn't know, sweeping left and right, a little wider
 each time, so it keeps coming back past where they were. It only ever locks back on to the same
 person: their face, anywhere in the picture; or with no face in view, someone who looks like them
-in two looks in a row and doesn't look (or have a face) more like someone else WallE remembers.
+in three looks in a row and doesn't look (or have a face) more like someone else WallE remembers.
 Anyone else it sees while scanning is ignored. Still lost after 10 seconds (`LOST_IDLE_AFTER_S`),
 it stops and goes idle; press **X** to look for them and follow again.
 

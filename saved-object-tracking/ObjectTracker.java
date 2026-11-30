@@ -1912,8 +1912,12 @@ public class ObjectTracker implements VisionProcessor {
                 camera.put(0, 0, focal, 0, w / 2.0, 0, focal, h / 2.0, 0, 0, 1);
                 Mat turn = new Mat();
                 Mat at3d = new Mat();
-                boolean solved = Calib3d.solvePnP(new MatOfPoint3f(body.toArray(new Point3[0])), new MatOfPoint2f(seen.toArray(new Point[0])),
-                        camera, new MatOfDouble(), turn, at3d, false, Calib3d.SOLVEPNP_SQPNP);
+                MatOfPoint3f bodyPoints = new MatOfPoint3f(body.toArray(new Point3[0]));
+                MatOfPoint2f seenPoints = new MatOfPoint2f(seen.toArray(new Point[0]));
+                boolean solved = Calib3d.solvePnP(bodyPoints, seenPoints, camera, new MatOfDouble(), turn, at3d, false, Calib3d.SOLVEPNP_SQPNP);
+                if (solved) { // (refined with OpenCV's Levenberg-Marquardt: a little more accurate on WallE's recordings)
+                    Calib3d.solvePnPRefineLM(bodyPoints, seenPoints, camera, new MatOfDouble(), turn, at3d);
+                }
                 // How far their hips are: ahead and to the side (the camera looks level, so height doesn't count).
                 // Cut off by the picture, it reads a little near: CUT_OFF_POSE_READS, learnt from recordings.
                 double cm = 100 * Math.hypot(at3d.get(0, 0)[0], at3d.get(2, 0)[0]);
