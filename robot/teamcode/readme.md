@@ -141,10 +141,16 @@ part of them is in view and their box jumps about); if they're heading out of th
 turns normally to keep them in view. If it loses them while they're too close (only their
 legs in view), it backs straight up slowly for up to 3 seconds rather than spinning to look.
 
-**When it loses them.** If they went out of the left of the picture, WallE turns left to find
-them; out of the right, right, until it finds them. If they vanish in the middle (someone in
-front), WallE waits `WAIT_BEFORE_SEARCH_S` for them to show again, then turns towards the side
-they were last on.
+**When it loses them.** For the first second WallE carries on as they left: if they went out of
+the left of the picture it turns left after them (right, right); if they were too close to see, it
+backs up; if they vanished in the middle (someone in front?), it waits. Still lost after 1 second
+(`LOST_SCAN_AFTER_S`), it stops for half a second, then scans for them, turning on the spot:
+round towards the side they went, or, if it doesn't know, sweeping left and right, a little wider
+each time, so it keeps coming back past where they were. It only ever locks back on to the same
+person: their face, anywhere in the picture; or with no face in view, someone who looks like them
+in two looks in a row and doesn't look (or have a face) more like someone else WallE remembers.
+Anyone else it sees while scanning is ignored. Still lost after 10 seconds (`LOST_IDLE_AFTER_S`),
+it stops and goes idle; press **X** to look for them and follow again.
 
 ### Testing without the robot
 

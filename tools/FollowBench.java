@@ -54,6 +54,8 @@ public class FollowBench {
     int corner = -1, cornersDone;
     double cornerWait;
     double walkSpeed;
+    double hideFrom = -1, hideFor = 0; // the detector can't find them at all from hideFrom for hideFor seconds (gone behind something)
+    double[] lostLog = {-1, -1, -1, -1, -1, 0}; // after hiding: lost at, stopped at, scanning from, found again at, idle at, moved while idle (s)
     String pattern = "";       // "stopgo": walks 4 s, stops 2 s; "varies": speeds up and slows down (0.5 to 1.5 times)
     boolean approach;          // the person walks straight up to WallE, stops about 80 cm away and sways
     boolean reached;
@@ -196,6 +198,10 @@ public class FollowBench {
     PersonTracker.Target camera(double[] view) {
         double d = view[0], angle = view[1];
         boolean visible = view[2] > 0, blocked = view[3] > 0;
+        if (hideFrom >= 0 && time >= hideFrom && time < hideFrom + hideFor) {
+            visible = false; // (gone: behind a wall, round a corner)
+            blocked = false;
+        }
         double front = d - 0.12;
         // The detector's looks: each sees the picture as it was when it started, and arrives LOOK_S later.
         if (time >= nextLook) {
@@ -377,6 +383,15 @@ public class FollowBench {
                 robot.playLoop(pad);
                 started = true;
                 commands.add(new double[] {time, drive.left, drive.right});
+                if (hideFrom >= 0 && time >= hideFrom) { // (what WallE does once they're gone)
+                    boolean still = drive.left == 0 && drive.right == 0;
+                    if (lostLog[0] < 0 && !t.seen) lostLog[0] = time;
+                    if (lostLog[0] >= 0 && lostLog[1] < 0 && still && time - lostLog[0] > 0.9) lostLog[1] = time;
+                    if (lostLog[1] >= 0 && lostLog[2] < 0 && Math.abs(drive.left - drive.right) > 0.3) lostLog[2] = time;
+                    if (lostLog[0] >= 0 && lostLog[3] < 0 && t.seen && time >= hideFrom + hideFor) lostLog[3] = time;
+                    if (lostLog[4] < 0 && !robot.isFollowing()) lostLog[4] = time;
+                    if (lostLog[4] >= 0 && !still) lostLog[5] += loop;
+                }
                 if (!t.seen && Math.abs(drive.left - drive.right) > 0.3) {
                     spinS += loop; // (turning on the spot to look for them)
                 }
@@ -493,6 +508,32 @@ public class FollowBench {
                     sum[2] / seeds, sum[3] / seeds, nearest, farthest);
             if (sum[7] > 0) System.out.printf(Locale.US, "    (backing off %.1f s a run: turning %.0f deg/s on average, swinging left-right %.1f times; spinning to look for them %.1f s)%n", sum[7] / seeds, sum[8] / seeds, sum[9] / seeds, sum[10] / seeds);
             if (sum[6] > 0) System.out.printf(Locale.US, "    (passers-by walked into WallE %.1f times a run)%n", sum[6] / seeds);
+        }
+        // Losing them: gone for a moment (back after 3 s), and gone for good.
+        System.out.println("they're gone (the camera can't find them) from 10 s:");
+        for (double gone : new double[] {3, 999}) {
+            double[] sum = new double[6];
+            int[] n = new int[6];
+            for (int s = 0; s < seeds; s++) {
+                MISS = 0.05;
+                BATTERY_V = 13.0;
+                FollowBench b = new FollowBench(s * 7919L + 1, 0.8, 0);
+                b.hideFrom = 10;
+                b.hideFor = gone;
+                b.run(gone > 100 ? 30 : 25);
+                for (int k = 0; k < 6; k++) {
+                    if (k == 5 || b.lostLog[k] >= 0) {
+                        sum[k] += k == 5 || k == 0 ? b.lostLog[k] : b.lostLog[k] - b.lostLog[0];
+                        n[k]++;
+                    }
+                }
+            }
+            System.out.printf(Locale.US, "  %-22s lost at %4.1f s; then stopped after %s, scanning after %s, found again %s, idle %s, moved while idle %.1f s%n",
+                    gone > 100 ? "for good:" : "for " + (int) gone + " s, then back:", sum[0] / Math.max(1, n[0]),
+                    n[1] == 0 ? "never" : String.format(Locale.US, "%.1f s", sum[1] / n[1]),
+                    n[2] == 0 ? "never" : String.format(Locale.US, "%.1f s", sum[2] / n[2]),
+                    n[3] == 0 ? "never" : String.format(Locale.US, "after %.1f s (%d of %d runs)", sum[3] / n[3], n[3], seeds),
+                    n[4] == 0 ? "never" : String.format(Locale.US, "after %.1f s (%d of %d runs)", sum[4] / n[4], n[4], seeds), sum[5] / seeds);
         }
         System.out.printf(Locale.US, "(%.1f s)%n", (System.nanoTime() - start) / 1e9);
     }

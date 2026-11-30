@@ -92,9 +92,8 @@ public class FollowObject extends LinearOpMode {
     public static final double BACKING_STEADY_WITHIN = 0.35;
     /** Backing power changes by at most this much a second, so it eases back instead of jerking. */
     public static final double BACKING_RAMP = 1.2;
-    /** Lost them while too close: back straight away at this power for up to this long, to bring them back into view. */
+    /** Lost them while too close: back straight away at this power (until LOST_SCAN_AFTER_S), to bring them back into view. */
     public static final double BACK_TO_SEE_POWER = 0.25;
-    public static final double BACK_TO_SEE_S = 3;
 
     /**
      * ADAPTIVE SPEED. WallE doesn't just drive harder the farther away they are: it matches their speed.
@@ -152,10 +151,23 @@ public class FollowObject extends LinearOpMode {
      */
     public static final double SEARCH_TURN_POWER = 0.45; // (more than TURN_START_POWER, or it won't turn)
     /**
-     * They vanished in the middle of the picture (someone in front of them?): wait this long for them to show again,
-     * then turn to look for them too. WallE keeps turning until it finds them.
+     * Lost them for this long (seconds): stop, then scan for them, turning on the spot (towards the side they went, or
+     * were last on). Until then WallE carries on as they left: turning after them if they walked out of one side,
+     * backing up if they were too close to see, or else waiting where it is. It only ever locks back on to the same
+     * person (PersonTracker checks their face and body), never anyone else it sees while scanning.
      */
-    public static final double WAIT_BEFORE_SEARCH_S = 3;
+    public static final double LOST_SCAN_AFTER_S = 1.0;
+    /** The stop before scanning (seconds): a still picture for the camera to look for them in. */
+    public static final double STOP_BEFORE_SCAN_S = 0.5;
+    /**
+     * Scanning when it doesn't know which way they went (they vanished in the middle): sweep towards the side they were
+     * last on for this long (seconds), then back the other way, each sweep this much longer, so it keeps coming back past
+     * where they were (they're most likely to show up there again) while looking wider each time. If they went off one
+     * side, it just keeps turning that way.
+     */
+    public static final double SCAN_SWEEP_S = 1.0;
+    /** Still lost after this long (seconds): stop scanning and go idle. Press X to follow them again. */
+    public static final double LOST_IDLE_AFTER_S = 10.0;
 
 
     // ===================== THE OPMODE (just the hardware) =====================
@@ -216,10 +228,10 @@ public class FollowObject extends LinearOpMode {
         private final WallEDrive drive;
         private final PersonTracker tracker;
         private boolean following;
+        private boolean idle;                      // gave up looking for them (LOST_IDLE_AFTER_S): stopped till X
         private double stopDistanceCm = PERSON_STOP_DISTANCE_CM;
         private long lostSinceNanos;               // when the object was lost while following (0 = it isn't)
-        private long lastLookNanos;
-        private double turnedForS;                 // how long WallE has spent turning to find it
+        private int scanDirection;                 // which way to scan for them (-1 left, 1 right, 0 = not decided)
         // Adaptive speed: how fast the gap is changing (cm/s, + = opening), and the power learnt to keep pace.
         private double lastDistanceCm;
         private long lastSeenNanos;
@@ -284,6 +296,8 @@ public class FollowObject extends LinearOpMode {
             tracker.setHighlightVisible(true); // (D-pad left/right and A still pick someone else while driving)
             if (g.x && !xWas) {
                 following = !following;
+                idle = false;
+                lostSinceNanos = 0;
                 drive.stop();
                 lastSeenNanos = 0;
                 keepUpPower = 0;
@@ -297,6 +311,7 @@ public class FollowObject extends LinearOpMode {
             if (g.y && !yWas) {
                 tracker.forgetPerson();
                 following = false;
+                idle = false;
             }
             double step = g.left_bumper ? 1 : STOP_DISTANCE_STEP_CM;
             if (g.dpad_up && !upWas) changeStopDistance(step);
@@ -310,6 +325,9 @@ public class FollowObject extends LinearOpMode {
                 action = "Stopped (B held)";
             } else if (following) {
                 action = followTarget(target);
+            } else if (idle) {
+                drive.stop();
+                action = String.format("Idle: lost them for %.0f s (X = look for them and follow again)", LOST_IDLE_AFTER_S);
             } else {
                 double speed = g.left_bumper ? 0.35 : 1.0; // drive by hand, exactly like WallE
                 drive.tank(-g.left_stick_y * speed, -g.right_stick_y * speed);
@@ -464,10 +482,11 @@ public class FollowObject extends LinearOpMode {
         }
 
         /**
-         * Can't see them. If they went out of view on the left, turn left to find them; on the right, turn right,
-         * and keep turning until they're found. If they vanished in the middle of the picture, someone may be in
-         * front of them: wait WAIT_BEFORE_SEARCH_S, then turn towards the side they were last on. Following
-         * carries on by itself as soon as they're seen again.
+         * Can't see them. For the first LOST_SCAN_AFTER_S, carry on as they left: if they went out of view on the left,
+         * turn left after them; on the right, right; too close to see, back up; vanished in the middle (someone in front
+         * of them?), wait. Still lost after that: stop for STOP_BEFORE_SCAN_S, then scan for them, turning on the spot
+         * towards the side they went (or were last on). Following carries on by itself as soon as they're seen again,
+         * and PersonTracker only locks back on to them, not anyone else. Lost for LOST_IDLE_AFTER_S: go idle.
          */
         private String lookForThem(PersonTracker.Target target) {
             if (!target.known) {
@@ -475,38 +494,53 @@ public class FollowObject extends LinearOpMode {
                 return "No one chosen - stopped (LB/RB to pick someone, then A)";
             }
             long now = clock.getAsLong();
-            double dt = lostSinceNanos == 0 ? 0 : Math.min(0.2, (now - lastLookNanos) / 1e9);
             if (lostSinceNanos == 0) {
                 lostSinceNanos = now;
-                turnedForS = 0;
+                scanDirection = 0;
             }
-            lastLookNanos = now;
-            if (SEARCH_TURN_POWER <= 0) {
+            double lostForS = (now - lostSinceNanos) / 1e9;
+            if (lostForS >= LOST_IDLE_AFTER_S) {
                 drive.stop();
-                return "Lost them - waiting for them";
+                following = false;
+                idle = true;
+                lostSinceNanos = 0;
+                return String.format("Idle: lost them for %.0f s (X = look for them and follow again)", LOST_IDLE_AFTER_S);
             }
-            int direction = target.exitSide; // -1 = turn left, 1 = turn right
-            // Lost them while they were too close (only their legs in view: the camera can't make them out)? They're
-            // right in front: back straight away slowly till they're in view again, rather than spin round.
-            if (direction == 0 && lastDistanceCm < stopDistanceCm - PERSON_TOO_CLOSE_CM && (now - lostSinceNanos) / 1e9 < BACK_TO_SEE_S) {
-                drive.tank(-BACK_TO_SEE_POWER, -BACK_TO_SEE_POWER);
-                return "Too close to see them - backing up";
+            int direction = target.exitSide; // -1 = they went off to the left, 1 = right, 0 = don't know
+            if (scanDirection == 0 && direction != 0) {
+                scanDirection = direction; // (the side they went: scan that way, even once the guess says they're back in the middle)
             }
-            String why;
-            if (direction == 0) {
-                double lostForS = (now - lostSinceNanos) / 1e9;
-                if (lostForS < WAIT_BEFORE_SEARCH_S && turnedForS == 0) {
-                    drive.stop();
-                    return "Lost them in the middle (hidden?) - waiting for them";
+            if (lostForS < LOST_SCAN_AFTER_S) {
+                // Lost them while they were too close (only their legs in view: the camera can't make them out)? They're
+                // right in front: back straight away slowly, rather than spin round.
+                if (direction == 0 && lastDistanceCm < stopDistanceCm - PERSON_TOO_CLOSE_CM) {
+                    drive.tank(-BACK_TO_SEE_POWER, -BACK_TO_SEE_POWER);
+                    return "Too close to see them - backing up";
                 }
-                direction = lastOffset < 0 ? -1 : 1; // towards the side they were last on
-                why = "Can't see them";
-            } else {
-                why = "They went off to the " + (direction < 0 ? "left" : "right");
+                if (direction != 0 && SEARCH_TURN_POWER > 0) {
+                    drive.tank(direction * SEARCH_TURN_POWER, -direction * SEARCH_TURN_POWER);
+                    return "They went off to the " + (direction < 0 ? "left" : "right") + " - turning after them";
+                }
+                drive.stop();
+                return "Lost them - waiting a moment for them";
             }
-            turnedForS += dt;
-            drive.tank(direction * SEARCH_TURN_POWER, -direction * SEARCH_TURN_POWER);
-            return why + " - turning " + (direction < 0 ? "left" : "right") + " until I find them";
+            if (lostForS < LOST_SCAN_AFTER_S + STOP_BEFORE_SCAN_S || SEARCH_TURN_POWER <= 0) {
+                drive.stop();
+                return String.format("Lost them for %.0f s - stopped, looking", lostForS);
+            }
+            int turn = scanDirection;
+            if (turn == 0) { // (sweep: SCAN_SWEEP_S one way, twice that back, three times that the first way again...)
+                double t = lostForS - LOST_SCAN_AFTER_S - STOP_BEFORE_SCAN_S;
+                int leg = 1;
+                while (t > leg * SCAN_SWEEP_S) {
+                    t -= leg * SCAN_SWEEP_S;
+                    leg++;
+                }
+                turn = (lastOffset < 0 ? -1 : 1) * (leg % 2 == 1 ? 1 : -1);
+            }
+            drive.tank(turn * SEARCH_TURN_POWER, -turn * SEARCH_TURN_POWER);
+            return String.format("Lost them - scanning %s for them only (idle in %.0f s)", turn < 0 ? "left" : "right",
+                    Math.ceil(LOST_IDLE_AFTER_S - lostForS));
         }
 
         /** If the camera code hit a problem, say so (it keeps going, but you should know). */

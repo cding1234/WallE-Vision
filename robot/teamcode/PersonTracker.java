@@ -94,13 +94,16 @@ public class PersonTracker implements VisionProcessor {
 
     /**
      * How alike someone has to look to be them (PersonDetector.samePerson, from the OSNet re-ID model): SAME_LOOK if
-     * it could be them, SURE_LOOK to be sure. Once we've lost them, anyone who looks like them at least FIND_AGAIN_LOOK,
-     * anywhere in the picture, counts as them. (On our recordings, even with the light changing a lot, the real person
-     * was mostly 0.55 to 0.9 and someone else was mostly around 0.5.)
+     * it could be them, SURE_LOOK to be sure. Once we've lost them, only the same person is locked back on to: their face,
+     * anywhere in the picture; or, with no face in view, someone who looks like them at least FIND_AGAIN_LOOK, in
+     * RELOCK_LOOKS looks in a row, and who doesn't look (or have a face) more like someone else WallE remembers. (On our
+     * recordings, even with the light changing a lot, the real person was mostly 0.55 to 0.9 and someone else was mostly
+     * around 0.5.)
      */
     private static final double SAME_LOOK = 0.55;
     private static final double SURE_LOOK = 0.68;
-    private static final double FIND_AGAIN_LOOK = 0.65;
+    private static final double FIND_AGAIN_LOOK = Double.parseDouble(System.getProperty("walle.findAgain", "0.65"));
+    private static final int RELOCK_LOOKS = Integer.parseInt(System.getProperty("walle.relockLooks", "2"));
     /**
      * Checking every other picture that nobody stepped in front of them: their clothes colours (PersonDetector.clothes),
      * kept up to date with the light. Below this, someone else is in their box.
@@ -295,6 +298,8 @@ public class PersonTracker implements VisionProcessor {
 
     // The person we're following.
     private Track them;                      // their box (null = nobody picked, or we lost them)
+    private boolean pickedByFace;            // findThem's last pick was by their face (not just their body)
+    private int relockVotes;                 // looks in a row that found them by their body while they were lost
     private boolean chosen;                  // someone has been picked
     private float[] theirLook;
     /** Their face, from a few sides (PersonDetector.face): it tells them apart from someone dressed the same. */
@@ -591,6 +596,17 @@ public class PersonTracker implements VisionProcessor {
         int theirs = -1;
         if (them != null || (chosen && theirLook != null)) {
             theirs = findThem(look);
+            // Lost (or hidden): their face locks back on at once; their body only in RELOCK_LOOKS looks in a row, so one
+            // look of a stranger who happens to look like them doesn't.
+            boolean lostOrHidden = them == null || hiddenSince > 0;
+            if (lostOrHidden && theirs >= 0 && !pickedByFace) {
+                relockVotes++;
+                if (relockVotes < RELOCK_LOOKS) {
+                    theirs = -1;
+                }
+            } else {
+                relockVotes = 0;
+            }
         }
         for (int i = 0; i < look.people.size(); i++) {
             Rect p = look.people.get(i);
@@ -812,8 +828,10 @@ public class PersonTracker implements VisionProcessor {
      */
     private int findThem(Look look) {
         Rect near = them != null ? them.rect() : lastBox;
+        boolean lostOrHidden = them == null || hiddenSince > 0;
         int best = -1;
         double bestScore = Double.NEGATIVE_INFINITY;
+        pickedByFace = false;
         for (int i = 0; i < look.people.size(); i++) {
             Rect p = look.people.get(i);
             float[] c = i < look.looks.size() ? look.looks.get(i) : null;
@@ -823,6 +841,9 @@ public class PersonTracker implements VisionProcessor {
                 continue; // (their face isn't theirs: it's someone else, however alike their clothes are)
             }
             boolean theirFace = face >= FACE_RECOGNISE; // (it's them, wherever they are)
+            if (lostOrHidden && !onlyLikeThem(i < look.faces.size() ? look.faces.get(i) : null, c)) {
+                continue; // (lost: never lock on to someone who's more like another person WallE knows)
+            }
             double overlap = near == null ? 0 : PersonDetector.overlap(p, near);
             double away = near == null ? 0 : Math.abs(p.x + p.width / 2.0 - (near.x + near.width / 2.0)) / Math.max(p.width, near.width);
             double bigger = near == null ? 1 : Math.max((double) p.height / near.height, (double) p.width / near.width);
@@ -838,10 +859,34 @@ public class PersonTracker implements VisionProcessor {
                 if (score > bestScore) {
                     bestScore = score;
                     best = i;
+                    pickedByFace = theirFace;
                 }
             }
         }
         return best;
+    }
+
+    /**
+     * False if this person's face is someone else's that WallE remembers, or (when we know who they are) their body is
+     * clearly more like someone else's than like theirs.
+     */
+    private boolean onlyLikeThem(float[] face, float[] look) {
+        if (memory == null) {
+            return true;
+        }
+        if (face != null) {
+            double[] f = memory.bestFace(face);
+            if (f[0] > 0 && f[0] != theirLabel && f[1] >= FACE_RECOGNISE && theirFace(face) < f[1] - FACE_MARGIN) {
+                return false;
+            }
+        }
+        if (look != null && theirLabel > 0) {
+            double[] b = memory.best(look);
+            if (b[0] > 0 && b[0] != theirLabel && b[1] >= RECOGNISE && memory.likeness(theirLabel, look) < b[1] - RECOGNISE_MARGIN) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** How alike this face is to theirs (the best of their faces we have), or -1 if there's no face to compare. */
@@ -943,6 +988,7 @@ public class PersonTracker implements VisionProcessor {
 
     private void forget() {
         them = null;
+        relockVotes = 0;
         lastFoundBox = null;
         foundMoveX = 0;
         theirLabel = 0;

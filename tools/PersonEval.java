@@ -34,14 +34,27 @@ public class PersonEval {
         int visible = 0, kept = 0, wrong = 0, losses = 0, chosenAt = -1; boolean had = true;
         double jitter = 0, lastEst = -1, lastReal = -1; int jitterN = 0; // (how much the reading moves while they stand still)
         StringBuilder timeline = new StringBuilder();
+        // -Dhide=from-to,from-to: paint over the person we follow in those pictures, so WallE loses them (with anyone else
+        // still in view). Counts pictures it was locked on to someone else meanwhile, and how soon it found them again.
+        List<int[]> hides = new ArrayList<>();
+        for (String h : System.getProperty("hide", "").split(",")) if (h.contains("-")) hides.add(new int[] {Integer.parseInt(h.split("-")[0]), Integer.parseInt(h.split("-")[1])});
+        int hiddenPics = 0, onSomeoneElse = 0, refoundTotal = 0, refound = 0, neverFound = 0; int afterHide = -1; boolean lostDuring = false, wasRelocked = false; int relocks = 0;
+        StringBuilder hideLog = new StringBuilder();
         for (int i = from; i < rows.size(); i++) {
             if ((i - from) % skip != 0) continue;
             long t0 = System.currentTimeMillis();
             Mat bgr = Imgcodecs.imread(set.resolve(String.format("%05d.jpg", Integer.parseInt(rows.get(i)[0]))).toString());
             if (ROUGH > 0) bgr = rough(bgr, rnd);
-            Mat rgb = new Mat(); Imgproc.cvtColor(bgr, rgb, Imgproc.COLOR_BGR2RGB);
             String[] tb = rows.get(i)[3].split(" ");
             double bx = Double.parseDouble(tb[0]), by = Double.parseDouble(tb[1]), bw = Double.parseDouble(tb[2]), bh = Double.parseDouble(tb[3]);
+            boolean hideNow = false;
+            for (int[] h : hides) hideNow |= i >= h[0] && i <= h[1];
+            if (hideNow) { // (a grey patch a little bigger than them: nothing for the detector to find)
+                org.opencv.core.Rect r = new org.opencv.core.Rect((int) (bx - 0.15 * bw), (int) (by - 0.05 * bh), (int) (1.3 * bw), (int) (1.1 * bh));
+                int x0 = Math.max(0, r.x), y0 = Math.max(0, r.y), x1 = Math.min(640, r.x + r.width), y1 = Math.min(480, r.y + r.height);
+                if (x1 > x0 && y1 > y0) Imgproc.rectangle(bgr, new org.opencv.core.Point(x0, y0), new org.opencv.core.Point(x1, y1), Core.mean(bgr), -1);
+            }
+            Mat rgb = new Mat(); Imgproc.cvtColor(bgr, rgb, Imgproc.COLOR_BGR2RGB);
             if (chosenAt >= 0 && !t.getTarget().known && i <= chosenAt + 3) {
                 if (Boolean.getBoolean("trace")) System.out.println("  couldn't choose them at pic " + chosenAt + ": " + t.getMessage());
                 chosenAt = -1; // (didn't work: as a driver would, try again)
@@ -60,6 +73,23 @@ public class PersonEval {
             for (String lb : t.getPeopleLabels()) labelsSeen.merge(lb.isEmpty() ? "(none yet)" : lb, 1, Integer::sum);
             if (firstWho == null && !t.followedLabel().isEmpty()) firstWho = t.followedLabel() + " at pic " + i;
             boolean has = g.seen; char c;
+            if (!hides.isEmpty()) {
+                if (hideNow) {
+                    hiddenPics++;
+                    // (Once it's lost them, anything it locks on to while they're still hidden is someone else.)
+                    if (has && lostDuring) { onSomeoneElse++; if (!wasRelocked) relocks++; }
+                    wasRelocked = has && lostDuring;
+                    if (!has) lostDuring = true;
+                    afterHide = -2;
+                } else if (afterHide == -2) {
+                    afterHide = 0; // (they're back in view)
+                }
+                if (afterHide >= 0) {
+                    boolean on = has && Math.abs(g.centerX - (bx + bw / 2)) < Math.max(40, 0.5 * bw);
+                    if (on) { refound++; refoundTotal += afterHide; hideLog.append(" found again after ").append(afterHide).append(" pics |"); afterHide = -1; }
+                    else if (++afterHide > 150) { neverFound++; hideLog.append(" not found again in 150 pics |"); afterHide = -1; }
+                }
+            }
             // Which label each person got: the one we follow (their real box) or someone else.
             { List<org.opencv.core.Rect> ps = t.getPeople(); List<String> ls = t.getPeopleLabels();
               for (int q = 0; q < Math.min(ps.size(), ls.size()); q++) { if (ls.get(q).isEmpty()) continue;
@@ -88,6 +118,7 @@ public class PersonEval {
         for (int p = 0; p < parts; p++) d.append(String.format(Locale.US, " %.1f%%", err[p] / Math.max(1, n[p])));
         System.out.printf(Locale.US, "chosen at pic %d | kept %.1f%% of %d visible | wrong %d | lost %d times | distance off%s | standing still, moves %.2f cm a picture%n", chosenAt, 100.0 * kept / Math.max(1, visible), visible, wrong, losses, d, jitter / Math.max(1, jitterN));
         if (Boolean.getBoolean("timeline")) for (int k = 0; k < timeline.length(); k += 100) System.out.println(String.format("%4d ", k) + timeline.substring(k, Math.min(timeline.length(), k + 100)));
+        if (!hides.isEmpty()) System.out.printf(Locale.US, "hidden %d pics: lost them %b, then locked on to someone else %d times, for %d pics |%s%n", hiddenPics, lostDuring, relocks, onSomeoneElse, hideLog);
         if (mem != null) { StringBuilder w = new StringBuilder(); whoGot.forEach((k, v) -> w.append(String.format(" %s: on the person we follow %d, on someone else %d |", k, v[0], v[1]))); System.out.println("labels:" + w); }
         if (mem != null) System.out.println("labels seen (frames): " + labelsSeen + " | followed: " + firstWho + " | remembered " + t.peopleRemembered());
         t.close();
