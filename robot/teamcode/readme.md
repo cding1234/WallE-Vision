@@ -5,6 +5,7 @@
 | OpMode | What it does |
 |---|---|
 | **Follow Person** | Pick a person on the Driver Station's camera view; WallE follows them, keeping 1.6 m away. Drive by hand too. |
+| **HuskyLens Follow** | Follows a person or an object with the HuskyLens instead of the webcam (basic). |
 | **WallE** | Just driving: left stick = left motors, right stick = right motors, left bumper = slow. |
 
 Following objects is switched off for now: WallE follows people only. The object tracking code
@@ -18,6 +19,7 @@ licence) into `TeamCode/src/main/assets`. The two old motor tests are kept in `s
 |---|---|
 | `FollowObject.java` | The Follow Person OpMode (it keeps its old file name, so the WallE Simulator finds it). All its decisions are in `FollowObject.Controller`, which the simulator runs too. Settings (stop distance, speeds) are at the top. |
 | `PersonTracker.java` | Finds the people in the webcam picture and follows the one you pick, and works out how far away they are. Camera settings (where it's mounted, field of view, height) are at the top. At the bottom, `PersonTracker.PersonDetector` runs the two models. |
+| `HuskyFollow.java` | The HuskyLens Follow OpMode. Its decisions are in `HuskyFollow.Controller` (the test bench runs it too: `BENCH_FLAGS="-Dhusky=true -Dfov=60" tools/run-bench.sh`). |
 | `WallEDrive.java` | The four drive motors (`fl`, `bl`, `fr`, `br`), shared by both OpModes. |
 | `WallE.java` | The plain driving OpMode. |
 
@@ -186,6 +188,29 @@ person: their face, anywhere in the picture; or with no face in view, someone wh
 in three looks in a row and doesn't look (or have a face) more like someone else WallE remembers.
 Anyone else it sees while scanning is ignored. Still lost after 10 seconds (`LOST_IDLE_AFTER_S`),
 it stops and goes idle; press **X** to look for them and follow again.
+
+### HuskyLens Follow (basic)
+
+The HuskyLens finds things itself and only sends their boxes (no pictures), so this is much simpler
+than Follow Person: it steers to keep the box in the middle, and keeps it the size it was when you
+pressed A.
+
+1. Setting up (once): plug it into an I2C port, set its Protocol to I2C (on the HuskyLens: General
+   Settings), and add it in Configure Robot under that I2C bus as **HuskyLens**, named `huskylens`.
+2. Pick what to follow with **X**: **People** (the HuskyLens's Object Recognition: point it at a person
+   and press its learn button once, so "person" is ID 1; it follows the nearest person, anyone, not one
+   particular person) or **Objects** (Object Tracking: frame the object in its square and press learn).
+3. Stand them where you want them, press **PLAY**, then **A** to follow: WallE keeps them the size
+   they look now. **D-pad up/down**: closer/farther. **B** (hold): stop. **A** again: drive by hand.
+
+For people it goes by the box's width, not its height: the HuskyLens sits low and sees a short
+picture, so a person 2 m away is already nearly the whole picture tall. It keeps pace with someone
+walking (a power learnt while they stay too far), turns with the least power that turns the treads,
+backs away gently, never drives towards something filling the view, and when it loses them: waits
+1 s, then turns towards where they were (or sweeps left and right), and gives up after 10 s. On the
+bench (60-degree view): standing still 13 cm off the distance, walking 32 to 48 cm, the same people
+lost almost never, except someone walking right past at arm's length (10 s lost a run, where the
+webcam code loses none).
 
 ### Testing without the robot
 

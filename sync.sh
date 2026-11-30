@@ -7,7 +7,7 @@ TEAMCODE="$ROBOT/TeamCode/src/main/java/org/firstinspires/ftc/teamcode"
 SIM="$HOME/WallESim"
 
 mkdir -p robot/teamcode robot/assets saved-object-tracking tools
-rsync -a --delete --include='PersonTracker.java' --include='FollowObject.java' --include='WallEDrive.java' \
+rsync -a --delete --include='PersonTracker.java' --include='FollowObject.java' --include='WallEDrive.java' --include='HuskyFollow.java' \
     --include='readme.md' --exclude='*' "$TEAMCODE/" robot/teamcode/
 rsync -a --delete "$ROBOT/TeamCode/src/main/assets/" robot/assets/
 rsync -a --delete "$ROBOT/saved-object-tracking/" saved-object-tracking/

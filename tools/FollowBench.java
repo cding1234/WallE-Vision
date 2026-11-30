@@ -279,6 +279,17 @@ public class FollowBench {
                 Math.max(0, centerX - half), Math.min(640, centerX + half));
     }
 
+    /** -Dhusky=true: run HuskyFollow (the HuskyLens OpMode) instead of Follow Person. */
+    static final boolean HUSKY = Boolean.getBoolean("husky");
+
+    /** What the HuskyLens would report: their box in its 320 x 240 picture (the part of them in view, top to bottom). */
+    static HuskyFollow.Sighting huskySees(PersonTracker.Target t) {
+        double d = Math.max(0.2, t.distanceCm / 100 + 0.12), vHalf = Math.atan(Math.tan(FOV / 2) * 0.75);
+        double up = Math.min(Math.atan((1.7 - PersonTracker.CAMERA_HEIGHT_CM / 100) / d), vHalf), down = Math.min(Math.atan(PersonTracker.CAMERA_HEIGHT_CM / 100 / d), vHalf);
+        double height = FOCAL / 2 * (Math.tan(up) + Math.tan(down));
+        return new HuskyFollow.Sighting(t.centerX / 2, 120, (t.boxRight - t.boxLeft) / 2, height);
+    }
+
     // ===================== WALLE'S PHYSICS (as the 3D simulator) =====================
 
     void physics(double h) {
@@ -403,15 +414,25 @@ public class FollowBench {
         boolean started = false;
         int losses = 0;
         boolean wasSeen = true;
-        double stopCm = FollowObject.PERSON_STOP_DISTANCE_CM;
+        double stopCm = HUSKY ? 200 : FollowObject.PERSON_STOP_DISTANCE_CM; // (HuskyLens: keeps them the size they were at the start, 2 m)
+        HuskyFollow.Controller husky = HUSKY ? new HuskyFollow.Controller(drive) : null;
         while (time < seconds) {
             if (time >= nextLoop) {
                 nextLoop += loop;
                 double[] view = lookAtPerson();
                 PersonTracker.Target t = camera(view);
                 latest.set(tracker, t);
-                pad.x = !started; // press X once: follow
-                robot.playLoop(pad);
+                if (husky != null) { // (the HuskyLens instead: press A once to follow; it reports the box it sees, 320 x 240)
+                    pad.a = !started && t.seen; // (press A once it sees them)
+                    husky.playLoop(pad, t.seen ? huskySees(t) : null, HuskyFollow.Mode.PEOPLE);
+                    if (!pad.a && !started) {
+                        time += phys;
+                        continue;
+                    }
+                } else {
+                    pad.x = !started; // press X once: follow
+                    robot.playLoop(pad);
+                }
                 started = true;
                 commands.add(new double[] {time, drive.left, drive.right});
                 if (hideFrom >= 0 && time >= hideFrom) { // (what WallE does once they're gone)
@@ -420,7 +441,7 @@ public class FollowBench {
                     if (lostLog[0] >= 0 && lostLog[1] < 0 && still && time - lostLog[0] > 0.9) lostLog[1] = time;
                     if (lostLog[1] >= 0 && lostLog[2] < 0 && Math.abs(drive.left - drive.right) > 0.3) lostLog[2] = time;
                     if (lostLog[0] >= 0 && lostLog[3] < 0 && t.seen && time >= hideFrom + hideFor) lostLog[3] = time;
-                    if (lostLog[4] < 0 && !robot.isFollowing()) lostLog[4] = time;
+                    if (lostLog[4] < 0 && !(husky != null ? husky.isFollowing() : robot.isFollowing())) lostLog[4] = time;
                     if (lostLog[4] >= 0 && !still) lostLog[5] += loop;
                 }
                 if (!t.seen && Math.abs(drive.left - drive.right) > 0.3) {
