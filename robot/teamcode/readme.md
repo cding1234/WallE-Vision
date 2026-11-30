@@ -132,14 +132,23 @@ WallE drifted until they walked out of the picture (the main way it lost people 
 below a certain power WallE hardly turns at all. Steering therefore starts at the least power
 that turns it: `TURN_START_POWER` standing still (about 0.4), `TURN_START_POWER_MOVING`
 driving along (about 0.12). Measure both on WallE: raise the power until it just starts to
-turn, and put those numbers in `FollowObject`.
+turn, and put those numbers in `FollowObject`. They don't have to be exactly in the middle:
+WallE only turns once they're more than `CENTER_TOLERANCE_PIXELS` (60) off straight ahead (twice
+that while it's standing still), and then turns till they're well back towards the middle, so it
+doesn't keep making little turns (on the bench, 10 to 70% fewer turns). Near the edge of the picture
+it turns harder (`EDGE_TURN_POWER`), so they stay in view.
 
-**Too close.** If someone comes nearer than the stop distance, WallE backs away steadily
-until it's properly back at the stop distance. While they're near the middle of the picture
-it steers by where they are smoothed over half a second, and only nudges gently (up close only
-part of them is in view and their box jumps about); if they're heading out of the picture it
-turns normally to keep them in view. If it loses them while they're too close (only their
-legs in view), it backs straight up slowly for up to 3 seconds rather than spinning to look.
+**Too close.** If someone comes nearer than the stop distance, WallE backs away slowly
+(`GENTLE_BACK_POWER` while only a little too close, up to `PERSON_BACK_UP_POWER` when they're
+under about a metre away, where the camera only sees their legs) until it's properly back at the
+stop distance: at most about 0.45 m/s on the bench, from 0.64 before. While they're near the middle
+of the picture it steers by where they are smoothed over half a second, and only nudges gently (up
+close only part of them is in view and their box jumps about); if they're heading out of the
+picture, judged by where they are right now too, it turns normally to keep them in view: keeping
+them in view comes before the distance. (On the bench, someone stepping quickly to the side close up
+was lost for 2.1 s a run before, 0.3 s now; on a tight square with sharp turns, 5.7 s before, none
+now.) If it loses them while they're too close, it turns towards the side they were on if they
+were well off to one side, or else backs straight up slowly, for up to a second, then scans.
 
 **When it loses them.** For the first second WallE carries on as they left: if they went out of
 the left of the picture it turns left after them (right, right); if they were too close to see, it

@@ -56,6 +56,13 @@ public class FollowBench {
     double walkSpeed;
     double hideFrom = -1, hideFor = 0; // the detector can't find them at all from hideFrom for hideFor seconds (gone behind something)
     double[] lostLog = {-1, -1, -1, -1, -1, 0}; // after hiding: lost at, stopped at, scanning from, found again at, idle at, moved while idle (s)
+    /** Zig-zag: side to side (4 m across), 1.5 m further away each time. */
+    static final double[][] ZIGZAG = new double[30][];
+    static {
+        for (int i = 0; i < ZIGZAG.length; i++) {
+            ZIGZAG[i] = new double[] {i % 2 == 0 ? 2 : -2, -1 - 1.5 * i};
+        }
+    }
     String pattern = "";       // "stopgo": walks 4 s, stops 2 s; "varies": speeds up and slows down (0.5 to 1.5 times)
     boolean approach;          // the person walks straight up to WallE, stops about 80 cm away and sways
     boolean reached;
@@ -65,6 +72,9 @@ public class FollowBench {
     double turnWhileBacking, backingS, lastTurnSign;
     int swings;
     double spinS;
+    double fastestBack;        // fastest WallE backed away (m/s)
+    int turnStarts;            // times WallE started turning while it could see them
+    boolean wasTurning;
     double passerEvery;
     final Random rnd;
     int bumps;               // WallE ran into the person it's following
@@ -115,10 +125,14 @@ public class FollowBench {
                 px = standX + 0.05 * Math.sin(time * 2);
             }
         } else if (walking) {
-            double[][] corners = {{3, 3}, {3, -3}, {-3, -3}, {-3, 3}};
+            double[][] corners = pattern.equals("zigzag") // (back and forth across in front of WallE, further away each time)
+                    ? ZIGZAG
+                    : pattern.equals("tight") ? new double[][] {{1.5, 1.5}, {1.5, -1.5}, {-1.5, -1.5}, {-1.5, 1.5}} // (sharp turns)
+                    : pattern.equals("sidestep") ? new double[][] {{1.5, 0}, {-1.5, 0}} // (quick steps to the side, close up)
+                    : new double[][] {{3, 3}, {3, -3}, {-3, -3}, {-3, 3}};
             if (corner < 0) { // the corner most nearly straight ahead of WallE
                 double fx = -Math.sin(heading), fz = -Math.cos(heading), best = -9;
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < corners.length; i++) {
                     double dx = corners[i][0] - px, dz = corners[i][1] - pz, d = Math.hypot(dx, dz);
                     double dot = (dx * fx + dz * fz) / d;
                     if (dot > best) {
@@ -136,7 +150,7 @@ public class FollowBench {
                     if (cornersDone % 2 == 0) {
                         cornerWait = 1.5;
                     }
-                    corner = (corner + 1) % 4;
+                    corner = (corner + 1) % corners.length;
                 } else {
                     double speed = walkSpeed;
                     if (pattern.equals("stopgo")) {
@@ -145,8 +159,16 @@ public class FollowBench {
                         speed = walkSpeed * (1 + 0.5 * Math.sin(2 * Math.PI * time / 7));
                     }
                     double step = Math.min(d, speed * dt);
-                    px += dx / d * step;
-                    pz += dz / d * step;
+                    double sx = dx / d * step, sz = dz / d * step;
+                    // (People walk round WallE rather than into it: no step towards it once they're nearly touching.)
+                    double tx = rx - px, tz = rz - pz, td = Math.hypot(tx, tz);
+                    double towards = (sx * tx + sz * tz) / Math.max(1e-6, td);
+                    if (td < ROBOT_R + PERSON_R + 0.25 && towards > 0) {
+                        sx -= towards * tx / td;
+                        sz -= towards * tz / td;
+                    }
+                    px += sx;
+                    pz += sz;
                     pYaw = Math.atan2(dx, dz);
                 }
             }
@@ -395,6 +417,14 @@ public class FollowBench {
                 if (!t.seen && Math.abs(drive.left - drive.right) > 0.3) {
                     spinS += loop; // (turning on the spot to look for them)
                 }
+                boolean turning = Math.abs(drive.left - drive.right) > 0.15;
+                if (turning && !wasTurning && t.seen && time > 1) {
+                    turnStarts++;
+                }
+                wasTurning = turning;
+                if (-vF > fastestBack) {
+                    fastestBack = -vF;
+                }
                 if (drive.left + drive.right < -0.05) { // backing up: how much is it turning, and swinging back and forth?
                     backingS += loop;
                     turnWhileBacking += Math.abs(Math.toDegrees(wz)) * loop;
@@ -441,7 +471,7 @@ public class FollowBench {
             gapN = 1;
         }
         return new double[] {lostS, losses, bumps, Math.sqrt(gapSq / Math.max(1, gapN)), nearest * 100, farthest * 100, passerBumps,
-                backingS, turnWhileBacking / Math.max(0.01, backingS), swings, spinS};
+                backingS, turnWhileBacking / Math.max(0.01, backingS), swings, spinS, fastestBack, turnStarts};
     }
 
     private static sun.misc.Unsafe unsafe() {
@@ -463,6 +493,7 @@ public class FollowBench {
             MISS = 0.05;
             FollowBench b = new FollowBench(Long.getLong("seed", 1), Double.parseDouble(System.getProperty("speed", "1.2")), 0);
             b.approach = Boolean.getBoolean("approach");
+            b.pattern = System.getProperty("pattern", "");
             b.run(Double.parseDouble(System.getProperty("secs", "20")));
             return;
         }
@@ -478,13 +509,16 @@ public class FollowBench {
                 {"walks 1.2 m/s, flat battery (12 V)", 1.2, 0.0, 0.05, 12.0},
                 {"walks 1.2 m/s, stops 2 s every 6 s", 1.2, 0.0, 0.05, 13.0, "stopgo"},
                 {"speeds up and slows down (0.5-1.5 m/s)", 1.0, 0.0, 0.05, 13.0, "varies"},
+                {"zig-zags across the picture, 1.2 m/s", 1.2, 0.0, 0.05, 13.0, "zigzag"},
+                {"tight square (3 m), sharp turns, 1.2 m/s", 1.2, 0.0, 0.05, 13.0, "tight"},
+                {"steps quickly to the side (3 m at 1.4 m/s), close", 1.4, 0.0, 0.05, 13.0, "sidestep"},
         };
         long start = System.nanoTime();
-        System.out.printf(Locale.US, "%-52s %8s %7s %6s %9s %9s %9s%n", "scenario (" + seeds + " runs of " + (int) seconds + " s)",
-                "lost s", "losses", "bumps", "gap rms", "nearest", "farthest");
-        System.out.println("  (bumps: WallE ran into them; someone walking past walking into WallE isn't counted)");
+        System.out.printf(Locale.US, "%-52s %8s %7s %6s %9s %9s %9s %6s%n", "scenario (" + seeds + " runs of " + (int) seconds + " s)",
+                "lost s", "losses", "bumps", "gap rms", "nearest", "farthest", "turns");
+        System.out.println("  (bumps: WallE ran into them; someone walking past walking into WallE isn't counted. turns: times it started turning while it could see them)");
         for (Object[] sc : scenarios) {
-            double[] sum = new double[11];
+            double[] sum = new double[13];
             double nearest = 999, farthest = 0;
             for (int s = 0; s < seeds; s++) {
                 MISS = (double) sc[3];
@@ -501,12 +535,14 @@ public class FollowBench {
                 sum[8] += r[8];
                 sum[9] += r[9];
                 sum[10] += r[10];
+                sum[11] = Math.max(sum[11], r[11]);
+                sum[12] += r[12];
                 nearest = Math.min(nearest, r[4]);
                 farthest = Math.max(farthest, r[5]);
             }
-            System.out.printf(Locale.US, "%-52s %8.1f %7.1f %6.1f %7.0fcm %7.0fcm %7.0fcm%n", sc[0], sum[0] / seeds, sum[1] / seeds,
-                    sum[2] / seeds, sum[3] / seeds, nearest, farthest);
-            if (sum[7] > 0) System.out.printf(Locale.US, "    (backing off %.1f s a run: turning %.0f deg/s on average, swinging left-right %.1f times; spinning to look for them %.1f s)%n", sum[7] / seeds, sum[8] / seeds, sum[9] / seeds, sum[10] / seeds);
+            System.out.printf(Locale.US, "%-52s %8.1f %7.1f %6.1f %7.0fcm %7.0fcm %7.0fcm %6.1f%n", sc[0], sum[0] / seeds, sum[1] / seeds,
+                    sum[2] / seeds, sum[3] / seeds, nearest, farthest, sum[12] / seeds);
+            if (sum[7] > 0) System.out.printf(Locale.US, "    (backing off %.1f s a run, at most %.2f m/s: turning %.0f deg/s on average, swinging left-right %.1f times; spinning to look for them %.1f s)%n", sum[7] / seeds, sum[11], sum[8] / seeds, sum[9] / seeds, sum[10] / seeds);
             if (sum[6] > 0) System.out.printf(Locale.US, "    (passers-by walked into WallE %.1f times a run)%n", sum[6] / seeds);
         }
         // Losing them: gone for a moment (back after 3 s), and gone for good.
